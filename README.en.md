@@ -7,14 +7,41 @@
 
 [中文](README.md) · [Releases](https://github.com/Platato-DA/dsh-task-center/releases) · [Usage](docs/USAGE.md) · [Compatibility](docs/COMPATIBILITY.md)
 
-An independent community plugin for **DeepSeek Harness 0.2.1-rc.5**. Version
-**0.1.0-beta.2** is the current public beta. The UI currently uses Simplified Chinese.
+An independent community plugin for **DeepSeek Harness 0.2.2-rc.3**
+(`engines.dsh` constraint `>=0.2.2-rc.1 <0.3.0`). Version **0.1.0-beta.3** is
+the current public beta. The interface follows your DSH UI language: English
+when DSH is English, Chinese when DSH is Chinese.
 
 ![Task Center installed in DSH](docs/screenshots/task-list.png)
 
 These are screenshots of the maintainer's real macOS installation, supplied on
 2026-10-31. The empty task list and “14 run records” reflect that installation;
 they are not bundled sample data or a test-coverage claim.
+
+## Interface language
+
+The plugin does not keep a language preference of its own. It consumes the
+locale DSH has already resolved, so switching the language in DSH settings
+switches this page too. Switching is a re-render, not a reload: the draft you are
+editing, the active tab, the search text, filters and open dialogs survive, and
+the form is never reset to defaults.
+
+- Supported: the `zh` and `en` locales DSH currently ships. Dictionaries are flat
+  semantic keys (for example `task.create`); adding a language means adding one
+  dictionary, not touching the UI code.
+- Fallback belongs to the host: missing entries and unsupported languages follow
+  DSH's fallback chain, and neither Chinese nor English rendering shows a raw key
+  or `undefined`.
+- Template cards localize their title and description and show the Chinese
+  original prompt next to them, so "what the template is for" and "what actually
+  runs" stay visibly separate. Built-in `task.prompt` text remains Chinese in this
+  release and is not rewritten by a UI language switch.
+- Your own data is never translated: saved task names and prompts, model ids,
+  workspace names, file paths, raw logs, model output and historical runs render
+  exactly as stored. A saved Chinese task stays Chinese under an English UI.
+- Dates, times, weekdays, durations and byte sizes follow the active language.
+  Time zones, cron, catch-up, timeouts and DST arithmetic are language-independent,
+  and switching languages changes no scheduling result.
 
 ## Features
 
@@ -28,22 +55,32 @@ they are not bundled sample data or a test-coverage claim.
 - One native Automation entry containing both executable tasks and DSH's native
   conversation reminders. A delivered reminder records message delivery; an
   executable task records the Agent turn's outcome. Their stores stay separate.
+- **Multi-agent orchestration** (0.1.0-beta.3): chain Agent steps into a DAG —
+  `dependsOn` for ordering, per-step model/permission/timeout, optional review
+  loop (the step output goes to a reviewer Agent; `PASS` mark passes, otherwise
+  it re-runs with feedback up to N rounds), placeholders
+  `{{steps.<id>.output}}`/`{{vars.<X>}}`/`{{feedback}}` to pass data between
+  steps, per-step retry, manual or scheduled trigger, and three built-in
+  templates. `flow_create`/`flow_update`/`flow_delete`/`flow_list`/`flow_run`/
+  `flow_status`/`flow_cancel`/`flow_retry` in chat, and a "Flows" tab in the UI
+  (definitions / run history / detail / JSON mode). See
+  [docs/FLOWS-DESIGN.md](docs/FLOWS-DESIGN.md).
 
 ## Install
 
-Use an initialized DSH Desktop **0.2.1-rc.5** installation and its matching `dsh`
+Use an initialized DSH Desktop **0.2.2-rc.1 or newer (before 0.3.0)** installation and its matching `dsh`
 command. Launch Desktop once to initialize it, then **fully quit the app** before
 installing. See the [official Desktop command guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#terminal-command)
 if `dsh` is unavailable in your terminal.
 
-Download `dsh-external-dsh-task-center-0.1.0-beta.2.tgz` from
+Download `dsh-external-dsh-task-center-0.1.0-beta.3.tgz` from
 [Releases](https://github.com/Platato-DA/dsh-task-center/releases), then run from its
 download directory:
 
 ```sh
 dsh --version
-# Expected: 0.2.1-rc.5
-dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.2.tgz
+# Expected: 0.2.2-rc.1 ~ before 0.3.0
+dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.3.tgz
 ```
 
 Reopen Desktop and select the existing Automation page. `SHA256SUMS.txt` is
@@ -51,7 +88,7 @@ provided with the release. A pinned GitHub install is also available; `lib/` is
 committed, so installation does not need a build script:
 
 ```sh
-dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.2'
+dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.3'
 ```
 
 Other DSH versions have not been accepted. Do not bypass the host compatibility

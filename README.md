@@ -2,18 +2,28 @@
 
 [![CI](https://github.com/Platato-DA/dsh-task-center/actions/workflows/ci.yml/badge.svg)](https://github.com/Platato-DA/dsh-task-center/actions/workflows/ci.yml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
-[![DSH 0.2.1-rc.5](https://img.shields.io/badge/DSH-0.2.1--rc.5-333333)](docs/COMPATIBILITY.md)
+[![DSH 0.2.2-rc.3](https://img.shields.io/badge/DSH-0.2.2--rc.3-333333)](docs/COMPATIBILITY.md)
 [![Public beta](https://img.shields.io/badge/status-public%20beta-orange.svg)](https://github.com/Platato-DA/dsh-task-center/releases)
 
-**在 DeepSeek Harness 里定时执行 Agent 任务，留下运行记录和真实文件产物。**
+**在 DeepSeek Harness 里定时执行 Agent 任务、编排多 Agent 协作，留下运行记录和真实文件产物。**
 
 [English](README.en.md) · [安装与使用](docs/USAGE.md) · [兼容性与限制](docs/COMPATIBILITY.md) · [发布检查](docs/RELEASE-READINESS.md) · [Release 下载](https://github.com/Platato-DA/dsh-task-center/releases)
 
-这是独立的社区插件，适配 **DeepSeek Harness 0.2.1-rc.5**。当前版本为 **0.1.0-beta.2**，欢迎试用和反馈；目前的界面语言是简体中文。
+这是独立的社区插件，适配 **DeepSeek Harness 0.2.2-rc.3**（`engines.dsh` 约束 `>=0.2.2-rc.1 <0.3.0`）。当前版本为 **0.1.0-beta.3**，欢迎试用和反馈；界面语言跟随 DSH 的界面语言设置。
 
 ![安装后的自动化任务页面](docs/screenshots/task-list.png)
 
 上图与下方表单图均来自维护者实际安装后的 DSH，由维护者于 2026-10-31 提供。首页是空任务状态；截图中的“14 条运行记录”是该安装环境的历史计数，不代表公开测试覆盖或新安装自带的数据。
+
+## 界面语言
+
+插件不自己保存语言偏好，只用 DSH 已经生效的界面语言：DSH 是中文时插件显示中文，DSH 是英文时插件显示英文。在 DSH 设置里切换语言后，已经打开的自动化任务页会一起切换，正在编辑的草稿、当前页签、搜索词、筛选和已打开的弹窗都保持原样；切换是重渲染，不是重新加载页面，也不会把表单重置成默认值。
+
+- 支持范围：DSH 当前内置的 `zh` 与 `en`。词典是扁平的语义 key（例如 `task.create`），新增语言只需补一套词典，界面代码不动。
+- 回退链由宿主负责：未支持的语言和缺失词条按宿主规则回退，正常中英文界面不会露出翻译 key 或 `undefined`。
+- 模板卡片的标题与说明会本地化；卡片上会同时列出中文原始任务指令，说明“模板说明”和“到点后真正执行的指令”的区别。内置模板的 `task.prompt` 本轮仍是中文原文，不随界面语言改写。
+- 你保存的任务名称、提示词、模型标识、工作区名称、文件路径、原始日志、模型输出和历史运行内容永远按原样显示，不翻译；已保存的中文任务在英文界面里仍然是中文，这是用户数据，不是漏翻。
+- 日期、时间、星期、时长和文件大小按当前语言格式化；任务的时区、cron、补跑、超时和 DST 计算与语言无关，切换语言不会改变任何调度结果。
 
 ## 可以做什么
 
@@ -33,12 +43,12 @@
 
 需要已经初始化的 DSH Desktop **0.2.1-rc.5**，以及该版本配套的 `dsh` 终端命令。先启动 Desktop 一次完成初始化，安装前**完全退出应用**。终端命令的设置见 [DSH 官方 Desktop 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#terminal-command)。
 
-从 [Releases](https://github.com/Platato-DA/dsh-task-center/releases) 下载 `dsh-external-dsh-task-center-0.1.0-beta.2.tgz`，在下载目录执行：
+从 [Releases](https://github.com/Platato-DA/dsh-task-center/releases) 下载 `dsh-external-dsh-task-center-0.1.0-beta.3.tgz`，在下载目录执行：
 
 ```sh
 dsh --version
-# 预期：0.2.1-rc.5
-dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.2.tgz
+# 预期：0.2.2-rc.1 ~ 0.3.0 之前
+dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.3.tgz
 ```
 
 重新打开 Desktop，进入左侧原有的“自动化任务”。Release 附带 `SHA256SUMS.txt`，可用于核对下载文件。
@@ -46,10 +56,35 @@ dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.2.tgz
 也可以安装固定的 GitHub 标签（仓库已包含 `lib/`，无需安装时编译）：
 
 ```sh
-dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.2'
+dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.3'
 ```
 
 安装与升级会经过 DSH 自身的版本检查。其他 DSH 版本目前不在支持范围；不要通过修改版本约束来绕过检查。更多方式、故障排查、升级和卸载见 [使用指南](docs/USAGE.md)。本项目目前通过 GitHub 分发，尚未发布到 npm。
+
+## 多 Agent 编排（0.1.0-beta.3 新增）
+
+把多个 Agent 步骤连成一个有向无环图（DAG）依次执行：上一步的产出自动喂给下一步，支持并行分支、独立模型/权限/超时和可选评审循环。
+
+**功能**：
+
+- DAG 编排：步骤按 `dependsOn` 声明依赖，同级自动并行
+- 每步可独立指定：模型、思考强度、权限预设、超时
+- 可选评审循环：步骤产出送评审 Agent，含 `PASS` 标记过审（默认 `PASS`），否则带评审意见返工，最多 N 轮
+- 占位符 `{{steps.<id>.output}}`/`{{vars.<X>}}`/`{{feedback}}` 在步骤间传数据
+- 执行详情：每步状态、轮次、输出、产物文件（可下载）、日志
+- 手动触发或定时触发；每步失败可单独重试（连带未完成的下游）
+- 预置模板：报告流水线、并行汇总、深度评审
+
+**怎么使用**：
+
+1. 左侧「自动化任务」→ 顶部「编排」页签 → 「编排定义」→「新建编排」（或「模板新建」）
+2. 表单或 JSON 模式写步骤：必填 `id`/`name`/`prompt`，可选 `dependsOn`/`model`/`timeoutMinutes`/`permissionPreset`/`review`
+3. 运行：点「立即运行」（需填 `vars` 时会先出变量弹窗）
+4. 查看：「编排历史」→ 点开一条执行 → 展开步骤看输出/产物/日志；终态步骤可「重试」
+
+**对话工具**：`flow_create` / `flow_update` / `flow_delete` / `flow_list` / `flow_run` / `flow_status` / `flow_cancel` / `flow_retry`，与界面共用校验。
+
+详细设计见 [FLOWS-DESIGN.md](docs/FLOWS-DESIGN.md)。
 
 ## 第一个任务
 

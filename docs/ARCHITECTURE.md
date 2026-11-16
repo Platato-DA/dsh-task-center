@@ -31,7 +31,8 @@ flowchart TD
 | `src/host/api.ts` | Trust checks, request policy, UI transport and artifact serving |
 | `src/host/tools.ts` | Model-visible task/run management tools |
 | `src/host/reminders.ts` | Native reminder read/update/delete adapter |
-| `src/client/index.tsx` | Native-slot UI, forms, filters and run details |
+| `src/client/index.tsx` | Native-slot UI, forms, filters, run details and locale wiring |
+| `src/shared/i18n.ts` | Flat `zh`/`en` dictionaries, plurals, and locale-aware formatters |
 | `src/shared/types.ts` | Shared records and API types |
 
 ## Separate records
@@ -57,6 +58,24 @@ back to changing the host's global default when per-agent selection is absent.
 The client registers the existing `main/schedules` key at priority `-10`, keeping
 the native priority-0 page registered. It also redirects the old `task-center`
 key. Unloading releases registrations; there is no extra sidebar entry.
+
+## Locale
+
+The client declares `inject = ['slots', 'locale']` and each `main` registration
+carries `locale: 'task-center'`. The renderer therefore hands the component the
+host's `t` for that namespace and re-renders outlets when the locale revision
+changes, while the entry key stays locale-independent — the page is updated, not
+remounted. Dictionaries are registered inside `ctx.effect(() =>
+ctx.locale.register('task-center', { zh, en }), 'task-center dictionaries')`, so
+unloading disposes them. A small typed React context carries `t` plus the active
+locale to descendants; date, weekday, duration and byte formatters take that
+locale explicitly and never borrow it from a module-level cache.
+
+Host-owned records stay structured: schedules travel as `ScheduleSpec` and
+reminders as a `ReminderDescriptor`, and the client formats them per locale.
+`describeSchedule()` and `describeReminder()` remain as raw fallbacks in the wire
+records. Host diagnostics carry a stable `code` plus an optional `key`/`params`;
+`message` and raw log text remain verbatim for troubleshooting.
 
 ## Build and distribution
 

@@ -31,6 +31,7 @@ import type {
 import { scanArtifacts } from './artifacts.ts'
 import type { TaskStore } from './store.ts'
 import { TEMPLATES } from './templates.ts'
+import { FLOW_TEMPLATES } from './flow-templates.ts'
 import {
   describeSchedule,
   formatInstant,
@@ -71,6 +72,11 @@ interface QueueItem {
   attempt: number
   /** True once we told the user this trigger is waiting for the active run. */
   deferred?: boolean
+  /**
+   * Orchestration lineage: which FlowStepRun produced this trigger. Copied onto
+   * the Run record so the UI and the flow engine can link runs back to flows.
+   */
+  flowMeta?: Run['flowMeta']
 }
 
 interface ActiveRun {
@@ -121,6 +127,13 @@ export class TaskEngine {
   private started = false
   private disposed = false
   private stopListening: Array<() => void> = []
+  /**
+   * Guest tasks (orchestration steps) live only in memory: they never reach the
+   * task list, never gain a schedule, and disappear with the process — the flow
+   * engine re-registers them per launch. Everything else about their runs is
+   * identical to a real task's: same queue, session, permissions, artifacts.
+   */
+  private readonly guests = new Map<string, Task>()
 
   constructor(ctx: AnyCtx, store: TaskStore, options: EngineOptions) {
     this.ctx = ctx
@@ -190,6 +203,7 @@ export class TaskEngine {
     this.active.clear()
     this.activeByTask.clear()
     this.bySession.clear()
+    this.guests.clear()
     this.queue = []
     this.deferred = []
     this.listeners.clear()
@@ -214,6 +228,9 @@ export class TaskEngine {
       if (startedMs !== null) {
         try {
           run.artifacts = scanArtifacts(this.workspaceOf(run.taskId), { sinceMs: startedMs, exclude: this.internalPaths() })
+          if (run.artifacts.length === 500) {
+            this.log('warn', `产物清单达到上限（500 条），实际可能更多——请在工作目录中查看完整列表`)
+          }
         } catch {
           /* the folder may be gone */
         }
@@ -233,8 +250,13 @@ export class TaskEngine {
     return [join(this.options.dataRoot, 'state.json'), join(this.options.dataRoot, 'tasks')]
   }
 
+  /** Stored task or a live guest task; `undefined` when neither exists. */
+  private taskOf(taskId: string): Task | undefined {
+    return this.store.tasks.find((entry) => entry.id === taskId) ?? this.guests.get(taskId)
+  }
+
   private workspaceOf(taskId: string): string {
-    const task = this.store.tasks.find((entry) => entry.id === taskId)
+    const task = this.taskOf(taskId)
     if (task === undefined) return this.options.dataRoot
     try {
       return this.resolveWorkspace(task)
@@ -281,14 +303,19 @@ export class TaskEngine {
       timeZone: hostTimeZone(),
       tasks: [...this.store.tasks].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       runs: [...this.store.runs].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
+      flows: [...this.store.flows].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
+      flowRuns: [...this.store.flowRuns].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
       models,
       templates: TEMPLATES,
+      flowTemplates: FLOW_TEMPLATES,
       ready: true,
       limits: { maxConcurrentRuns: this.options.maxConcurrentRuns, runHistory: this.options.runHistory },
       // Native reminders are merged in by the transport, not by the engine:
       // this engine owns only its own tasks and runs.
       reminders: [],
       reminderError: null,
+      reminderErrorCode: null,
+      reminderErrorDetail: null,
       ...this.hostCatalogs(),
     }
   }
@@ -388,6 +415,19 @@ export class TaskEngine {
   }
 
   /** Registered Host workspaces, in registry order. Throws when the seam is broken. */
+  /** Host catalogs for validating a flow save; null fields mean "cannot check". */
+  validationDefaults(): TaskDefaults {
+    return this.taskDefaults()
+  }
+
+  /**
+   * Resolve a guest task's folder the same way a real task's folder resolves,
+   * so flow steps see workspaceId renames and custom paths identically.
+   */
+  guestWorkspace(task: Task): string {
+    return this.resolveWorkspace(task)
+  }
+
   private workspaceList(): WorkspaceEntry[] {
     const registry = this.capability('workspaceRegistry')
     if (registry === undefined || registry === null || typeof registry.list !== 'function') {
@@ -510,6 +550,7 @@ export class TaskEngine {
     let changed = false
     for (const task of this.store.tasks) {
       const issues: string[] = []
+      const details: NonNullable<Task['legacyIssueDetails']> = []
       // --- permission ---------------------------------------------------
       if (task.permissionPreset === null) {
         const pair = task.permission ?? { approval: 'never', sandbox: 'workspace-write' }
@@ -527,6 +568,7 @@ export class TaskEngine {
         } else {
           task.permissionSource = 'legacy'
           issues.push(`权限组合（沙箱 ${pair.sandbox} / 审批 ${pair.approval}）不对应任何宿主预设，请重新选择`)
+          details.push({ code: 'permission_pair_unknown', params: { sandbox: pair.sandbox, approval: pair.approval } })
         }
       }
       // --- workspace ----------------------------------------------------
@@ -546,6 +588,7 @@ export class TaskEngine {
         } else {
           task.workspaceSource = 'custom'
           issues.push(`工作文件夹是原始路径 ${task.workspace}，未登记为宿主工作区`)
+          details.push({ code: 'workspace_unregistered', params: { path: task.workspace } })
         }
       } else if (task.workspaceId === null && (task.workspace === null || task.workspace.trim() === '')) {
         task.workspaceSource = 'task-dir'
@@ -554,9 +597,14 @@ export class TaskEngine {
       if (task.model === null) {
         task.modelSource = 'legacy'
         issues.push('模型未固化（老任务，运行时跟随宿主默认模型）')
+        details.push({ code: 'model_unpinned' })
       }
       if (JSON.stringify(task.legacyIssues ?? []) !== JSON.stringify(issues)) {
         task.legacyIssues = issues
+        changed = true
+      }
+      if (JSON.stringify(task.legacyIssueDetails ?? []) !== JSON.stringify(details)) {
+        task.legacyIssueDetails = details.length === 0 ? undefined : details
         changed = true
       }
     }
@@ -642,13 +690,15 @@ export class TaskEngine {
     return { ok: true, value: { affected } }
   }
 
-  duplicate(id: string): ApiResult<Task> {
+  duplicate(id: string, suffix?: string): ApiResult<Task> {
     const task = this.store.tasks.find((entry) => entry.id === id)
     if (task === undefined) return { ok: false, code: 'task_not_found', message: '任务不存在' }
     const copy: Task = {
       ...structuredClone(task),
       id: randomUUID(),
-      name: `${task.name}（副本）`,
+      // The suffix is presentation text, chosen by the caller's locale; the
+      // default only covers an older client.
+      name: `${task.name}${typeof suffix === 'string' && suffix !== '' ? suffix : '（副本）'}`,
       sessionId: null,
       enabled: false,
       createdAt: new Date(this.now()).toISOString(),
@@ -751,6 +801,45 @@ export class TaskEngine {
     this.persist()
     this.notify()
     return { ok: true, value: { removed } }
+  }
+
+  /**
+   * Launch an orchestration step as a guest task. The task record is in-memory
+   * only — its Run still lands in the shared history with `trigger: 'flow'` and
+   * `flowMeta` set, so the UI can trace it back to its flow run. Same-task
+   * serialization does not apply: each launch carries a fresh guest id.
+   */
+  runGuest(task: Task, flowMeta: NonNullable<Run['flowMeta']>): ApiResult<Run> {
+    if (this.disposed) return { ok: false, code: 'engine_disposed', message: '引擎已停止' }
+    this.guests.set(task.id, task)
+    const run = this.enqueue(task, 'flow', null, 1, flowMeta)
+    return { ok: true, value: run }
+  }
+
+  /**
+   * Forget a guest task. Runs already started keep executing and keep their
+   * Run record; runs still queued are cancelled because their task object is
+   * about to become unreachable.
+   */
+  forgetGuest(taskId: string): void {
+    this.guests.delete(taskId)
+    const stale: string[] = []
+    for (const item of [...this.queue, ...this.deferred]) {
+      if (item.taskId === taskId) stale.push(item.runId)
+    }
+    if (stale.length === 0) return
+    this.queue = this.queue.filter((item) => item.taskId !== taskId)
+    this.deferred = this.deferred.filter((item) => item.taskId !== taskId)
+    const at = new Date(this.now()).toISOString()
+    for (const run of this.store.runs) {
+      if (!stale.includes(run.id)) continue
+      run.status = 'cancelled'
+      run.endedAt = at
+      run.error = { message: '编排执行已取消', code: 'flowrun_cancelled' }
+      run.log.push({ at, level: 'warn', text: '编排执行取消，本步骤未再启动' })
+    }
+    this.persist()
+    this.notify()
   }
 
   /** Resolve a task by id, exact name, or an unambiguous name fragment. */
@@ -955,7 +1044,13 @@ export class TaskEngine {
         : Math.min(TIMER_CEILING_MS, 5_000)
     this.timer = setTimeout(() => {
       this.timer = null
-      void this.tick().catch((error: Error) => this.log('error', `调度循环异常：${error.message}`))
+      void this.tick()
+        .catch((error: Error) => this.log('error', `调度循环异常：${error.message}`))
+        .finally(() => {
+          // A tick failure must never kill the scheduling loop silently;
+          // re-arm the next check the same way a clean tick does.
+          if (this.timer === null && !this.disposed) this.arm()
+        })
     }, Math.max(delay, 500))
     // A pending timer must never keep the Host process alive on its own.
     ;(this.timer as unknown as { unref?: () => void }).unref?.()
@@ -963,7 +1058,7 @@ export class TaskEngine {
 
   /* ------------------------------------------------------------- run queue */
 
-  private enqueue(task: Task, trigger: RunTrigger, scheduledFor: string | null, attempt: number): Run {
+  private enqueue(task: Task, trigger: RunTrigger, scheduledFor: string | null, attempt: number, flowMeta?: Run['flowMeta']): Run {
     const at = new Date(this.now()).toISOString()
     const run: Run = {
       id: randomUUID(),
@@ -988,12 +1083,13 @@ export class TaskEngine {
       artifacts: [],
       tools: [],
       log: [{ at, level: 'info', text: `已入队（触发：${describeTrigger(trigger)}${scheduledFor === null ? '' : `，计划 ${formatInstant(Date.parse(scheduledFor), task.timeZone)}`}）` }],
+      ...(flowMeta === undefined ? {} : { flowMeta }),
     }
     this.store.replace(
       this.store.tasks,
       pruneRuns([run, ...this.store.runs], this.options.runHistory, (entry) => this.isLive(entry)),
     )
-    this.queue.push({ runId: run.id, taskId: task.id, trigger, scheduledFor, attempt })
+    this.queue.push({ runId: run.id, taskId: task.id, trigger, scheduledFor, attempt, flowMeta })
     this.persist()
     this.notify()
     this.pump()
@@ -1005,7 +1101,7 @@ export class TaskEngine {
     this.releaseDeferred()
     while (this.active.size < this.options.maxConcurrentRuns && this.queue.length > 0) {
       const item = this.queue.shift() as QueueItem
-      if (this.activeByTask.has(item.taskId)) {
+      if (this.activeByTask.has(item.taskId) && item.flowMeta === undefined) {
         // Same-task serialization keeps the trigger: dropping it here used to
         // cancel a real occurrence without the user ever seeing why.
         this.deferred.push({ ...item, deferred: true })
@@ -1042,7 +1138,7 @@ export class TaskEngine {
   /* -------------------------------------------------------------- execution */
 
   private async execute(item: QueueItem): Promise<void> {
-    const task = this.store.tasks.find((entry) => entry.id === item.taskId)
+    const task = this.taskOf(item.taskId)
     const run = this.store.runs.find((entry) => entry.id === item.runId)
     if (task === undefined || run === undefined) return
     if (this.disposed) return
@@ -1565,7 +1661,7 @@ export class TaskEngine {
     if (active.cancelTimeout !== null) clearTimeout(active.cancelTimeout)
 
     const run = this.store.runs.find((entry) => entry.id === active.runId)
-    const task = this.store.tasks.find((entry) => entry.id === active.taskId)
+    const task = this.taskOf(active.taskId)
     const nowIso = new Date(this.now()).toISOString()
     if (run !== undefined) {
       run.status = status
@@ -1575,6 +1671,9 @@ export class TaskEngine {
       run.tools = dedupeTools(active.tools)
       if (active.texts.length > 0) run.output = clip(active.texts.join('\n\n'))
       run.artifacts = scanArtifacts(active.workspace, { sinceMs: active.startedMs, exclude: this.internalPaths() })
+      if (run.artifacts.length === 500) {
+        this.log('warn', `产物清单达到上限（500 条），实际可能更多——请在工作目录中查看完整列表`)
+      }
       run.log.push({
         at: nowIso,
         level: status === 'succeeded' ? 'info' : 'error',
@@ -1596,8 +1695,11 @@ export class TaskEngine {
       task.lastError =
         status === 'succeeded' || error === null ? null : { message: error.message, at: nowIso }
       // A manual run must not consume the pending schedule: leaving `nextRunAt`
-      // alone keeps the due occurrence due, so the plan still fires.
-      if (run === undefined || run.trigger !== 'manual') this.recompute(task, this.now())
+      // alone keeps the due occurrence due, so the plan still fires. Guest
+      // (flow) tasks have no schedule, so recompute would be meaningless.
+      if (!this.guests.has(task.id) && (run === undefined || run.trigger !== 'manual')) {
+        this.recompute(task, this.now())
+      }
     }
     if (run !== undefined) run.retryAt = null
     this.persist()
@@ -1617,6 +1719,9 @@ export class TaskEngine {
    * it ever fires.
    */
   private scheduleRetry(task: Task, run: Run): void {
+    // A guest task belongs to an orchestration step; retries there are decided
+    // by the flow engine (rounds), never by the task retry pipeline.
+    if (this.guests.has(task.id)) return
     if (!task.enabled) return
     if (run.attempt > task.maxRetries) return
     const delay = RETRY_BACKOFF_MS * run.attempt
@@ -1735,6 +1840,14 @@ function normalizeTask(input: Task, existing: Task | undefined, options: EngineO
     if (workspaceId !== null && issue.startsWith('工作文件夹是原始路径')) return false
     return true
   })
+  // The structured notes follow the sentences above: a reason that no longer
+  // applies (the user picked a preset) disappears from both.
+  const legacyIssueDetails = (input.legacyIssueDetails ?? existing?.legacyIssueDetails ?? []).filter((issue) => {
+    if (issue?.code === 'model_unpinned' && pinnedModel !== null) return false
+    if (issue?.code === 'permission_pair_unknown' && permissionPreset !== null) return false
+    if (issue?.code === 'workspace_unregistered' && workspaceId !== null) return false
+    return true
+  })
   const task: Task = {
     id: typeof input.id === 'string' && input.id.length > 0 ? input.id : randomUUID(),
     name,
@@ -1749,6 +1862,7 @@ function normalizeTask(input: Task, existing: Task | undefined, options: EngineO
     permissionPreset,
     permissionSource: permissionPreset !== null ? 'preset' : 'legacy',
     legacyIssues,
+    ...(legacyIssueDetails.length === 0 ? {} : { legacyIssueDetails }),
     sessionMode: input.sessionMode === 'persistent' ? 'persistent' : 'independent',
     sessionId: input.sessionMode === 'persistent' ? (existing?.sessionId ?? input.sessionId ?? null) : null,
     sessionModelKey:
@@ -1922,6 +2036,8 @@ export function describeTrigger(trigger: RunTrigger): string {
       return '手动'
     case 'retry':
       return '重试'
+    case 'flow':
+      return '编排步骤'
     default:
       return trigger
   }

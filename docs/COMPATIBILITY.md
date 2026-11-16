@@ -9,13 +9,25 @@
 | Actual installed screenshots | macOS Desktop, supplied by maintainer on 2026-10-31 |
 | Development | Node.js 22+, pnpm 9.15.9 |
 | Automated CI | Linux Node 22/24, macOS Node 22; workflow results are visible in Actions |
-| UI language | Simplified Chinese; English README provided |
+| UI language | Follows the DSH UI locale (`zh` / `en`); no plugin-level preference. Built-in template `task.prompt` text stays Chinese in this release |
 | Distribution | GitHub source/tag and prebuilt Release `.tgz`; not npm |
 
 `engines.dsh` intentionally stays narrow. DSH's session, permission and native
 slot APIs are evolving. Passing unit tests on another platform does not establish
 host compatibility. Windows, Linux Desktop and web-profile UI acceptance have
 not been completed for this release.
+
+### Language surface
+
+The plugin renders its own dictionaries for the DSH `zh` and `en` locales and
+formats dates, weekdays, durations and byte sizes per locale. Schedule and
+reminder records stay structured, so the displayed summary changes with the
+language while the stored rule does not. User data — task names and prompts,
+model ids, workspace names, paths, logs, model output and history — is never
+translated. Adding a language means adding one dictionary to `src/shared/i18n.ts`;
+which locales the host offers is still the host's decision. Automated evidence is
+recorded in [UI-I18N-VERIFICATION.md](UI-I18N-VERIFICATION.md); a live-install
+language-switch matrix there is still pending maintainer confirmation.
 
 ## Known limitations
 

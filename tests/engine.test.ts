@@ -13,11 +13,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { TaskEngine } from '../src/host/engine.ts'
+import { FlowEngine } from '../src/host/flow.ts'
 import { TaskStore } from '../src/host/store.ts'
 import { registerTools } from '../src/host/tools.ts'
 import { readHistory, readReminders, deleteReminder, updateReminder } from '../src/host/reminders.ts'
 import { describeSchedule, nextOccurrence, parseCron, previousOccurrence, withinWindow } from '../src/host/time.ts'
-import type { Run, Task } from '../src/shared/types.ts'
+import type { Flow, Run, Task } from '../src/shared/types.ts'
 
 /* ------------------------------------------------------------------ harness */
 
@@ -59,6 +60,8 @@ class FakeHost {
   private counter = 0
   /** What the next turn does: complete, fail, or hang until cancelled. */
   behaviour: 'complete' | 'fail' | 'hang' | 'approval' = 'complete'
+  /** Text the fake assistant answers with; lets review-verdict tests inject a marker. */
+  messageText = '完成了一轮工作'
   /** Files the fake agent writes into its working folder. */
   written: string[] = []
   policyCalls: Array<{ sessionId: string; policy: string }> = []
@@ -216,6 +219,7 @@ class FakeHost {
       if (session === undefined) throw new Error('no session')
       const behaviour = this.behaviour
       const written = [...this.written]
+      const text = this.messageText
       setTimeout(() => {
         this.emit('session/event', session, { type: 'turn/start', data: { turn: 1 } })
         this.emit('session/event', session, {
@@ -224,7 +228,7 @@ class FakeHost {
         })
         this.emit('session/event', session, {
           type: 'assistant/message',
-          data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '完成了一轮工作' }] } },
+          data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } },
         })
         for (const path of written) {
           try {
@@ -1747,6 +1751,333 @@ console.log('\n卸载不能被一个挂起的超时检查反向写入')
   await pending
   eq('已卸载的检查不再产生新排队运行', h.store.runs.filter((run) => run.taskId === 'due-after-owner').length, 0)
   eq('已卸载的检查不再写入存储', h.store.stats.writes, writes)
+  h.cleanup()
+}
+
+/* --------------------------------------------------------------- flow engine */
+
+console.log('\n编排引擎（DAG + 评审 + 异常路径）')
+
+interface FlowHarness extends Harness {
+  flows: FlowEngine
+}
+
+function makeFlowHarness(): FlowHarness {
+  const base = makeHarness()
+  const flows = new FlowEngine(base.engine, base.store, {
+    dataRoot: join(base.dir, 'data'),
+    graceSeconds: 90,
+    log: (level, text) => base.logs.push(`${level}: ${text}`),
+    clock: () => base.clock.now,
+  })
+  const inner = base.cleanup
+  return {
+    ...base,
+    flows,
+    cleanup: () => {
+      flows.dispose()
+      inner()
+    },
+  }
+}
+
+function baseFlow(overrides: Partial<Flow> = {}): Flow {
+  const nowIso = '2026-03-01T12:00:00.000Z'
+  return {
+    id: 'flow-1',
+    name: '测试编排',
+    description: '',
+    steps: [{ id: 'a', name: '步骤A', prompt: '做 A', dependsOn: [], onFail: 'stop' }],
+    enabled: true,
+    schedule: null,
+    timeZone: 'UTC',
+    missedPolicy: 'skip',
+    startAt: null,
+    endAt: null,
+    defaultTimeoutMinutes: 20,
+    workspaceId: null,
+    workspace: null,
+    workspaceSource: 'task-dir',
+    permissionPreset: null,
+    permission: { approval: 'never', sandbox: 'workspace-write' },
+    vars: {},
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    nextRunAt: null,
+    lastRunAt: null,
+    lastRunStatus: null,
+    lastError: null,
+    ...overrides,
+  }
+}
+
+{
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  const saved = h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-a',
+      steps: [
+        { id: 'a', name: '产出', prompt: '写 a', dependsOn: [], onFail: 'stop' },
+        { id: 'b', name: '汇总', prompt: '合并 {{steps.a.output}}', dependsOn: ['a'], onFail: 'stop' },
+      ],
+    }),
+  )
+  check('编排保存成功', saved.ok)
+  const started = h.flows.runNow('flow-a')
+  check('手动启动成功', started.ok)
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'succeeded', 5000)
+  const fr = h.flows.findFlowRun(flowRunId)
+  eq('两步 DAG 全部成功', fr?.steps.map((step) => step.status), ['succeeded', 'succeeded'])
+  check('步骤运行记录 trigger=flow', h.store.runs.every((run) => run.trigger === 'flow'))
+  check('flowMeta 指向本编排执行', h.store.runs.every((run) => run.flowMeta?.flowRunId === flowRunId))
+  check('产出运行 id 已记录', typeof fr?.steps[0]?.outputRunId === 'string')
+  check('步骤输出已捕获', (fr?.steps[0]?.output ?? '').includes('完成了一轮工作'))
+  h.cleanup()
+}
+
+{
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  h.host.messageText = '已审阅产出，质量达标。\nPASS\n以上结论。'
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-review',
+      steps: [
+        {
+          id: 'w',
+          name: '写稿',
+          prompt: '写',
+          dependsOn: [],
+          onFail: 'stop',
+          review: { prompt: '评审产出', passMarker: 'PASS', maxRounds: 2 },
+        },
+      ],
+    }),
+  )
+  const started = h.flows.runNow('flow-review')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'succeeded', 5000)
+  const step = h.flows.findFlowRun(flowRunId)?.steps[0]
+  eq('整行 PASS 判评审通过', step?.status, 'succeeded')
+  eq('评审通过记录 verdict', step?.verdict, 'pass')
+  eq('评审轮次=1', step?.reviewRounds, 1)
+  h.cleanup()
+}
+
+{
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  // “PASS” appears as a substring but never on its own line — must NOT pass.
+  h.host.messageText = '检查结论：产出未达标，存在 PASS 字样的误判示例'
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-anti-pass',
+      steps: [
+        {
+          id: 'w',
+          name: '写稿',
+          prompt: '写',
+          dependsOn: [],
+          onFail: 'stop',
+          review: { prompt: '评审产出', passMarker: 'PASS', maxRounds: 1 },
+        },
+      ],
+    }),
+  )
+  const started = h.flows.runNow('flow-anti-pass')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'failed', 5000)
+  const step = h.flows.findFlowRun(flowRunId)?.steps[0]
+  eq('子串 PASS 不再误判通过', step?.status, 'failed')
+  eq('评审未通过记录 verdict', step?.verdict, 'fail')
+  check('达最大轮次后失败原因可读', (step?.error ?? '').includes('评审未通过'))
+  h.cleanup()
+}
+
+{
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  h.host.behaviour = 'hang'
+  h.flows.saveFlow(baseFlow({ id: 'flow-edit', steps: [{ id: 'a', name: '唯一步骤', prompt: 'x', dependsOn: [], onFail: 'stop' }] }))
+  const started = h.flows.runNow('flow-edit')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.host.promptCount === 1)
+  await sleep(20)
+  // Edit the definition while the step run is in flight: step 'a' disappears.
+  const edited = h.flows.saveFlow(
+    baseFlow({ id: 'flow-edit', steps: [{ id: 'z', name: '替换步骤', prompt: 'x', dependsOn: [], onFail: 'stop' }] }),
+  )
+  check('运行中编辑定义仍合法', edited.ok)
+  const session = h.host.sessions.get('session-1') as FakeSession
+  h.host.emit('session/event', session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'failed', 5000)
+  const step = h.flows.findFlowRun(flowRunId)?.steps[0]
+  eq('定义被改后步骤不再卡住', step?.status, 'failed')
+  check('失败原因说明定义已变更', (step?.error ?? '').includes('编排定义在运行中被修改'))
+  h.cleanup()
+}
+
+{
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  h.host.behaviour = 'hang'
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-review-removed',
+      steps: [
+        {
+          id: 'a',
+          name: '写稿',
+          prompt: '写',
+          dependsOn: [],
+          onFail: 'stop',
+          review: { prompt: '评审', passMarker: 'PASS', maxRounds: 2 },
+        },
+      ],
+    }),
+  )
+  const started = h.flows.runNow('flow-review-removed')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.host.promptCount === 1)
+  await sleep(20)
+  // Producer finishes → review run launches (still hanging).
+  h.host.emit('session/event', h.host.sessions.get('session-1') as FakeSession, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'completed' } },
+  })
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.steps[0]?.status === 'reviewing')
+  await waitFor(() => h.host.promptCount === 2)
+  await sleep(20)
+  // Strip the review spec while the review run is in flight.
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-review-removed',
+      steps: [{ id: 'a', name: '写稿', prompt: '写', dependsOn: [], onFail: 'stop' }],
+    }),
+  )
+  h.host.emit('session/event', h.host.sessions.get('session-2') as FakeSession, {
+    type: 'turn/end',
+    data: { turn: 1, reason: { kind: 'completed' } },
+  })
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'succeeded', 5000)
+  const step = h.flows.findFlowRun(flowRunId)?.steps[0]
+  eq('评审被移除后按无评审通过', step?.status, 'succeeded')
+  h.cleanup()
+}
+
+{
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  h.host.behaviour = 'hang'
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-cancel',
+      steps: [
+        { id: 'a', name: '步骤A', prompt: 'x', dependsOn: [], onFail: 'stop' },
+        { id: 'b', name: '步骤B', prompt: 'x', dependsOn: ['a'], onFail: 'stop' },
+      ],
+    }),
+  )
+  const started = h.flows.runNow('flow-cancel')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.steps[0]?.status === 'launched')
+  h.flows.cancelFlowRun(flowRunId)
+  const fr = h.flows.findFlowRun(flowRunId)
+  eq('取消后编排执行收尾', fr?.status, 'cancelled')
+  eq('在途步骤取消、未启动步骤跳过', fr?.steps.map((step) => step.status), ['cancelled', 'skipped'])
+  h.cleanup()
+}
+
+{
+  // A corrupted persisted flow (unparseable timezone) must not load or tick.
+  const dir = mkdtempSync(join(tmpdir(), 'task-center-flow-guard-'))
+  const file = join(dir, 'state.json')
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      tasks: [],
+      runs: [],
+      flows: [
+        {
+          id: 'f1',
+          name: '坏编排',
+          steps: [{ id: 'a' }],
+          schedule: { kind: 'daily', time: '09:00' },
+          timeZone: 'Not/AZone',
+          enabled: true,
+        },
+      ],
+      flowRuns: [],
+    }),
+  )
+  const s = new TaskStore(file)
+  s.load()
+  eq('坏时区编排加载时被拒收', s.flows.length, 0)
+  rmSync(dir, { recursive: true, force: true })
+}
+
+{
+  // retryStep: a failed step plus its unsucceeded downstream rerun; the
+  // already-succeeded prefix stays untouched.
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  h.host.behaviour = 'fail'
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-retry',
+      steps: [
+        { id: 'a', name: '步骤A', prompt: 'x', dependsOn: [], onFail: 'stop' },
+        { id: 'b', name: '步骤B', prompt: 'x', dependsOn: ['a'], onFail: 'stop' },
+      ],
+    }),
+  )
+  const started = h.flows.runNow('flow-retry')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'failed')
+  let fr = h.flows.findFlowRun(flowRunId)
+  eq('失败后下游被跳过', fr?.steps.map((step) => step.status), ['failed', 'skipped'])
+  const ghost = h.flows.retryStep(flowRunId, 'ghost')
+  check('未知步骤重试被拒', !ghost.ok && ghost.code === 'step_not_found')
+  h.host.behaviour = 'complete'
+  h.host.messageText = '重试后成功'
+  const retried = h.flows.retryStep(flowRunId, 'a')
+  check('手动重试受理', retried.ok)
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'succeeded')
+  fr = h.flows.findFlowRun(flowRunId)
+  eq('重试后两个步骤都成功', fr?.steps.map((step) => step.status), ['succeeded', 'succeeded'])
+  eq('重试步骤轮次累计', fr?.steps.map((step) => step.round), [2, 1])
+  check('运行日志记录手动重试', (fr?.log ?? []).some((entry) => entry.text.includes('手动重试')))
+  h.cleanup()
+}
+
+{
+  // retryStep rejects while the flow run is still live.
+  const h = makeFlowHarness()
+  await h.engine.start()
+  h.flows.start()
+  h.host.behaviour = 'hang'
+  h.flows.saveFlow(
+    baseFlow({
+      id: 'flow-retry-busy',
+      steps: [{ id: 'a', name: '步骤A', prompt: 'x', dependsOn: [], onFail: 'stop' }],
+    }),
+  )
+  const started = h.flows.runNow('flow-retry-busy')
+  const flowRunId = started.ok ? started.value.id : ''
+  await waitFor(() => h.flows.findFlowRun(flowRunId)?.status === 'running')
+  const result = h.flows.retryStep(flowRunId, 'a')
+  check('运行中的编排拒绝步骤重试', !result.ok && result.code === 'flowrun_not_active')
+  h.flows.cancelFlowRun(flowRunId)
   h.cleanup()
 }
 

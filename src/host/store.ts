@@ -8,7 +8,7 @@
 import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-import type { Run, Task } from '../shared/types.ts'
+import type { Flow, FlowRun, Run, Task } from '../shared/types.ts'
 
 const VERSION = 1
 
@@ -16,10 +16,12 @@ export interface PersistedState {
   version: number
   tasks: Task[]
   runs: Run[]
+  flows: Flow[]
+  flowRuns: FlowRun[]
 }
 
 export function emptyState(): PersistedState {
-  return { version: VERSION, tasks: [], runs: [] }
+  return { version: VERSION, tasks: [], runs: [], flows: [], flowRuns: [] }
 }
 
 /**
@@ -60,6 +62,41 @@ function isRunRecord(value: unknown): value is Run {
   )
 }
 
+/** A flow must not load if the scheduler cannot even parse its shape. */
+function isFlowRecord(value: unknown): value is Flow {
+  const flow = value as Partial<Flow> | null
+  if (typeof flow !== 'object' || flow === null) return false
+  if (typeof flow.id !== 'string' || flow.id === '') return false
+  if (typeof flow.name !== 'string' || !Array.isArray(flow.steps)) return false
+  // schedule null = manual-only flow; anything else must be a plain object so
+  // recomputeFlow does not explode on a corrupted string/array.
+  if (flow.schedule !== null && (typeof flow.schedule !== 'object' || flow.schedule === null)) return false
+  if (flow.schedule !== null && typeof (flow.schedule as { kind?: unknown }).kind !== 'string') return false
+  // A bad timeZone throws inside Intl nextOccurrence at tick time; drop early.
+  if (typeof flow.timeZone === 'string') {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: flow.timeZone })
+    } catch {
+      return false
+    }
+  } else if (flow.timeZone !== undefined) return false
+  return true
+}
+
+function isFlowRunRecord(value: unknown): value is FlowRun {
+  const run = value as Partial<FlowRun> | null
+  return (
+    typeof run === 'object' &&
+    run !== null &&
+    typeof run.id === 'string' &&
+    run.id !== '' &&
+    typeof run.flowId === 'string' &&
+    typeof run.status === 'string' &&
+    Array.isArray(run.steps) &&
+    Array.isArray(run.log)
+  )
+}
+
 /**
  * Read + write the plugin's own storage file.
  *
@@ -85,6 +122,14 @@ export class TaskStore {
     return this.state.runs
   }
 
+  get flows(): Flow[] {
+    return this.state.flows
+  }
+
+  get flowRuns(): FlowRun[] {
+    return this.state.flowRuns
+  }
+
   get stats(): { writes: number; lastError: string | null } {
     return { writes: this.writes, lastError: this.lastError }
   }
@@ -96,10 +141,16 @@ export class TaskStore {
       const parsed = JSON.parse(text) as Partial<PersistedState>
       const rawTasks = Array.isArray(parsed.tasks) ? parsed.tasks : []
       const rawRuns = Array.isArray(parsed.runs) ? parsed.runs : []
+      const rawFlows = Array.isArray(parsed.flows) ? parsed.flows : []
+      const rawFlowRuns = Array.isArray(parsed.flowRuns) ? parsed.flowRuns : []
       const tasks = rawTasks.filter(isTaskRecord)
       const runs = rawRuns.filter(isRunRecord)
-      const dropped = rawTasks.length - tasks.length + (rawRuns.length - runs.length)
-      this.state = { version: VERSION, tasks, runs }
+      const flows = rawFlows.filter(isFlowRecord)
+      const flowRuns = rawFlowRuns.filter(isFlowRunRecord)
+      const dropped =
+        rawTasks.length - tasks.length + (rawRuns.length - runs.length) +
+        rawFlows.length - flows.length + (rawFlowRuns.length - flowRuns.length)
+      this.state = { version: VERSION, tasks, runs, flows, flowRuns }
       if (dropped > 0) {
         // Keep the good records and report the rest: guessing at half-written
         // entries is how a corrupt file turns into a silently wrong schedule.
@@ -128,9 +179,13 @@ export class TaskStore {
     }
   }
 
-  /** Replace the whole state and persist it. */
+  /**
+   * Replace the task/run half and persist it. Flow collections are untouched:
+   * the task engine owns this call signature, while the flow engine mutates the
+   * `flows`/`flowRuns` getters in place and flushes.
+   */
   replace(tasks: Task[], runs: Run[]): void {
-    this.state = { version: VERSION, tasks, runs }
+    this.state = { ...this.state, tasks, runs }
     this.flush()
   }
 

@@ -25,7 +25,7 @@ try {
   assert.ok(existsSync(join(extracted, manifest.main)))
   assert.ok(existsSync(join(extracted, manifest.dsh.bundle.patch)))
   assert.equal(manifest.license, 'BSD-3-Clause')
-  assert.equal(manifest.engines.dsh, '0.2.1-rc.5')
+  assert.match(manifest.engines.dsh, /^>=\S+ <\S+$/, 'engines.dsh must be a semver range like ">=0.2.2-rc.1 <0.3.0"')
   assert.ok(!manifest.scripts.prepare && !manifest.scripts.install && !manifest.scripts.postinstall,
     'Installing the prebuilt package must not run a build script')
   const plugin = await import(pathToFileURL(join(extracted, manifest.main)).href)

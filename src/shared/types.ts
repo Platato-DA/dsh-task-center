@@ -22,8 +22,8 @@ export type RunStatus =
   | 'cancelled'
   | 'timeout'
 
-/** Why a run exists, kept separate from its status. */
-export type RunTrigger = 'schedule' | 'catchup' | 'manual' | 'retry'
+/** Why a run exists, kept separate from its status. `flow` = an orchestration step. */
+export type RunTrigger = 'schedule' | 'catchup' | 'manual' | 'retry' | 'flow'
 
 /** Independent: a fresh Session per run. Persistent: one dedicated Session reused. */
 export type SessionMode = 'independent' | 'persistent'
@@ -182,6 +182,17 @@ export interface Task {
    * legacy task whose permission pair matches no Host preset. Never silent.
    */
   legacyIssues: string[]
+  /**
+   * Structured form of the same review notes, so the UI can translate them
+   * instead of parroting the Host's Chinese sentence. Absent on old data.
+   */
+  legacyIssueDetails?: LegacyIssue[]
+}
+
+/** One migration note: a stable code plus the values the sentence interpolates. */
+export interface LegacyIssue {
+  code: 'permission_pair_unknown' | 'workspace_unregistered' | 'model_unpinned' | string
+  params?: Record<string, string | number>
 }
 
 export interface Run {
@@ -222,6 +233,12 @@ export interface Run {
   artifacts: ArtifactRef[]
   tools: Array<{ name: string; title: string }>
   log: RunLogEntry[]
+  /**
+   * Orchestration lineage of a step run. Absent on plain task runs. The taskId
+   * of a flow step run is a per-step guest id (`flow:<flowRunId>:<stepId>`),
+   * never a Task id, so `flowMeta` is how the UI links the run back to its flow.
+   */
+  flowMeta?: { flowId: string; flowRunId: string; stepId: string; role: 'step' | 'review' }
 }
 
 export interface ModelCatalogEntry {
@@ -240,14 +257,174 @@ export interface TaskTemplate {
   task: Partial<Task> & { name: string; prompt: string }
 }
 
+/* ================================================================ flows */
+
+/**
+ * What a failed step does to the rest of the DAG. `stop` halts new launches
+ * (running steps still settle); `continue` lets independent branches finish.
+ */
+export type StepFailPolicy = 'stop' | 'continue'
+
+/**
+ * One orchestration step: a prompt template plus its DAG position and optional
+ * per-step overrides. `review` turns the step into an evaluator–optimizer loop:
+ * the step's producer run is judged by a reviewer run, and a FAIL verdict feeds
+ * the review text back into the next producer round (bounded by `maxRounds`).
+ */
+export interface FlowStep {
+  /** Stable id inside the flow, referenced by `dependsOn` and templates. */
+  id: string
+  name: string
+  /**
+   * Prompt template. Placeholders: `{{vars.X}}`, `{{flow.name}}`,
+   * `{{flow.trigger}}`, `{{step.id}}`, `{{step.round}}`,
+   * `{{steps.<id>.output}}`, `{{steps.<id>.files}}`, `{{feedback}}`.
+   * Unknown placeholders are left verbatim.
+   */
+  prompt: string
+  /** Step ids that must succeed before this step launches; `[]` = entry step. */
+  dependsOn: string[]
+  onFail: StepFailPolicy
+  /** Per-step runtime cap; absent = the flow's defaultTimeoutMinutes. */
+  timeoutMinutes?: number | null
+  /** Per-step model pin; absent = the Host default at launch time. */
+  model?: ModelChoice | null
+  reasoningEffort?: string | null
+  /** Per-step Host permission preset; absent = the flow-level / legacy pair. */
+  permissionPreset?: string | null
+  review?: ReviewSpec | null
+}
+
+export interface ReviewSpec {
+  /**
+   * Reviewer prompt template. In addition to step placeholders it sees
+   * `{{produced.output}}` and `{{produced.files}}` of the current round.
+   */
+  prompt: string
+  /** Verdict marker: the review passes when its output contains this token. */
+  passMarker: string
+  /** Hard cap on producer→review cycles (1..5). */
+  maxRounds: number
+  model?: ModelChoice | null
+  reasoningEffort?: string | null
+  permissionPreset?: string | null
+  timeoutMinutes?: number | null
+}
+
+/** An orchestration definition: a DAG of agent steps plus an optional schedule. */
+export interface Flow {
+  id: string
+  name: string
+  description: string
+  steps: FlowStep[]
+  enabled: boolean
+  schedule: ScheduleSpec | null
+  /** IANA zone for the schedule and display. */
+  timeZone: string
+  missedPolicy: MissedPolicy
+  /** Validity window (ISO); null = unbounded. */
+  startAt: string | null
+  endAt: string | null
+  /** Fallback run timeout for steps that do not set their own. */
+  defaultTimeoutMinutes: number
+  /** Workspace selection, same semantics as Task. */
+  workspaceId: string | null
+  workspace: string | null
+  workspaceSource: WorkspaceSource
+  /** Flow-level permission preset; step-level preset wins when both exist. */
+  permissionPreset: string | null
+  permission: { approval: 'ask' | 'never'; sandbox: 'read-only' | 'workspace-write' | 'danger-full-access' }
+  /** Caller-supplied variables, merged into `{{vars.*}}` at run start. */
+  vars: Record<string, string>
+  createdAt: string
+  updatedAt: string
+  nextRunAt: string | null
+  lastRunAt: string | null
+  lastRunStatus: FlowRunStatus | null
+  lastError: { message: string; at: string } | null
+}
+
+export type FlowRunStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
+
+export type FlowStepStatus =
+  | 'pending'
+  | 'launched'
+  | 'reviewing'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled'
+
+export interface FlowStepRun {
+  stepId: string
+  status: FlowStepStatus
+  /** Every Run id this step produced (round attempts + review runs), in order. */
+  runIds: string[]
+  /**
+   * Producer attempt counter for this flow run. Monotonic across manual
+   * retries — it feeds guest ids (`flow:<id>:<step>:r<round>`) so rounds must
+   * never be reused or guest ids collide. NOT the same as "rounds within the
+   * current review cycle": `reviewRounds` tracks that; `reviewCycleRounds`
+   * is what `maxRounds` compares against.
+   */
+  round: number
+  /** Completed review rounds. */
+  reviewRounds: number
+  /**
+   * Rounds produced within the CURRENT review cycle. Reset by `retryStep` so
+   * a manually retried step gets a fresh `maxRounds` budget; left untouched
+   * by `retryStep` for succeeded steps that keep their history.
+   */
+  reviewCycleRounds?: number
+  verdict: 'pass' | 'fail' | null
+  /** Clipped producer output captured for downstream injection and display. */
+  output: string | null
+  artifactPaths: string[]
+  /**
+   * Run id that produced `output`/`artifactPaths` (the last settled producer
+   * run). The artifact endpoint needs a concrete runId, and runIds mixes
+   * producer + review runs so it cannot be inferred reliably.
+   */
+  outputRunId?: string
+  error: string | null
+}
+
+export interface FlowRun {
+  id: string
+  flowId: string
+  flowName: string
+  status: FlowRunStatus
+  trigger: RunTrigger
+  /** Planned occurrence for scheduled/catchup triggers. */
+  scheduledFor: string | null
+  createdAt: string
+  startedAt: string | null
+  endedAt: string | null
+  durationMs: number | null
+  vars: Record<string, string>
+  steps: FlowStepRun[]
+  error: string | null
+  log: RunLogEntry[]
+}
+
+export interface FlowTemplate {
+  id: string
+  name: string
+  description: string
+  flow: Partial<Flow> & { name: string; steps: FlowStep[] }
+}
+
 /** One consistent snapshot the manager UI renders from. */
 export interface StateSnapshot {
   now: string
   timeZone: string
   tasks: Task[]
   runs: Run[]
+  flows: Flow[]
+  flowRuns: FlowRun[]
   models: ModelCatalogEntry[]
   templates: TaskTemplate[]
+  flowTemplates: FlowTemplate[]
   /** True while DSH is still binding the web listener. */
   ready: boolean
   limits: { maxConcurrentRuns: number; runHistory: number }
@@ -255,6 +432,10 @@ export interface StateSnapshot {
   reminders: ReminderRow[]
   /** Non-null when the Host reminder service failed; tasks stay usable. */
   reminderError: string | null
+  /** Stable code for `reminderError` (absent on older payloads). */
+  reminderErrorCode?: string | null
+  /** The lower-level failure text behind `reminderError`, for diagnosis. */
+  reminderErrorDetail?: string | null
   /** Host-registered workspaces the editor offers. */
   workspaces: WorkspaceEntry[]
   /** Directory the Host would default to, shown as the first suggestion. */
@@ -274,7 +455,7 @@ export type ApiRequest =
   | { op: 'task.delete'; id: string }
   | { op: 'task.enabled'; id: string; enabled: boolean }
   | { op: 'task.bulk'; ids: string[]; action: 'enable' | 'pause' | 'delete' }
-  | { op: 'task.duplicate'; id: string }
+  | { op: 'task.duplicate'; id: string; suffix?: string }
   | { op: 'run.now'; id: string }
   | { op: 'run.cancel'; runId: string }
   | { op: 'run.retry'; runId: string }
@@ -296,6 +477,22 @@ export type ApiRequest =
   | { op: 'workspaces' }
   | { op: 'permissions' }
   | { op: 'workspace.create'; path: string }
+  | { op: 'flow.save'; flow: Flow }
+  | { op: 'flow.delete'; id: string }
+  | { op: 'flow.enabled'; id: string; enabled: boolean }
+  | { op: 'flow.duplicate'; id: string; suffix?: string }
+  | { op: 'flow.run.now'; id: string; vars?: Record<string, string> }
+  | { op: 'flowrun.cancel'; flowRunId: string }
+  | { op: 'flowrun.step.retry'; flowRunId: string; stepId: string }
+  | { op: 'flowruns.list'; filter?: FlowRunFilter }
+  | { op: 'flowrun.detail'; flowRunId: string }
+  | { op: 'flowruns.clear'; flowId?: string }
+
+export interface FlowRunFilter {
+  status?: FlowRunStatus | 'all'
+  flowId?: string | 'all'
+  limit?: number
+}
 
 export interface RunFilter {
   status?: RunStatus | 'all'
@@ -312,7 +509,14 @@ export interface ApiOk<T> {
 export interface ApiErr {
   ok: false
   code: string
+  /** Host-side sentence; shown verbatim when no translation applies. */
   message: string
+  /**
+   * Optional semantic key + interpolation values for known diagnostics. The
+   * message stays the fallback, so an older client never shows a blank error.
+   */
+  key?: string
+  params?: Record<string, string | number>
 }
 
 export type ApiResult<T> = ApiOk<T> | ApiErr

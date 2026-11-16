@@ -12,8 +12,9 @@
  * raw value (the registry renders and freezes it).
  */
 
-import type { Run, ScheduleSpec, Task } from '../shared/types.ts'
+import type { Flow, FlowStep, Run, ScheduleSpec, Task } from '../shared/types.ts'
 import type { TaskEngine } from './engine.ts'
+import type { FlowEngine } from './flow.ts'
 import { listTimeZones, hostTimeZone } from './time.ts'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -21,6 +22,8 @@ type AnyCtx = any
 
 export interface ToolDeps {
   engine: TaskEngine
+  /** Orchestration engine for the flow_* tools; absent = build without flows. */
+  flowEngine?: FlowEngine
   ctx: AnyCtx
 }
 
@@ -239,9 +242,16 @@ async function resolveModel(engine: TaskEngine, raw: unknown): Promise<{ provide
   if (typeof raw !== 'string') throw new Error('model 需要写成 "provider/model"')
   const wanted = raw.trim()
   const snapshot = await engine.snapshot()
-  const entry = snapshot.models.find(
-    (item) => `${item.provider}/${item.model}` === wanted || item.model === wanted,
-  )
+  const exact = snapshot.models.find((item) => `${item.provider}/${item.model}` === wanted)
+  if (exact !== undefined) return { provider: exact.provider, model: exact.model }
+  // Bare model names must be unambiguous across providers; a silent first match
+  // could pin the wrong provider.
+  const byName = snapshot.models.filter((item) => item.model === wanted)
+  if (byName.length > 1) {
+    const options = byName.slice(0, 6).map((item) => `${item.provider}/${item.model}`).join('、')
+    throw new Error(`模型 ${wanted} 在多个 provider 下都有，请写成 "provider/model"：${options}`)
+  }
+  const entry = byName[0]
   if (entry === undefined) {
     const preview = snapshot.models
       .slice(0, 6)
@@ -709,7 +719,431 @@ export function buildTools(deps: ToolDeps): CompiledTool[] {
         return { runId, message: `已请求停止运行 ${runId}，状态会在记录里更新。` }
       },
     }),
+    ...flowTools(deps),
   ]
+}
+
+/* ---------------------------------------------------------------- flows */
+
+const FLOW_STEP_SCHEMA = {
+  type: 'object',
+  properties: {
+    id: { type: 'string', description: '步骤 id，字母数字-_，被 dependsOn 引用' },
+    name: { type: 'string', description: '步骤显示名' },
+    prompt: { type: 'string', description: '步骤指令模板，可用 {{steps.<id>.output}} {{steps.<id>.files}} {{vars.X}} {{feedback}} 占位符' },
+    dependsOn: { type: 'array', items: { type: 'string' }, description: '上游步骤 id 列表，全部成功后本步才启动；省略=入口步骤' },
+    onFail: { type: 'string', enum: ['stop', 'continue'], description: '失败后 stop=停掉未启动步骤（默认），continue=继续可启动的独立分支' },
+    model: { type: 'string', description: '可选，本步骤专用模型，写成 "provider/model"' },
+    reasoningEffort: { type: 'string', description: '可选思考档位，需所选模型支持' },
+    timeoutMinutes: { type: 'number', description: '可选，本步超时分钟数；省略用编排默认' },
+    permissionPreset: { type: 'string', description: '可选，本步权限预设（覆盖编排默认；完全权限不可设）' },
+    review: {
+      type: 'object',
+      description: '可选评审循环：产出后被评审 agent 检查，不通过则带评审意见返工',
+      properties: {
+        prompt: { type: 'string', description: '评审指令，可用 {{produced.output}} {{produced.files}}' },
+        passMarker: { type: 'string', description: '评审输出含此标记即通过，默认 PASS' },
+        maxRounds: { type: 'number', description: '最多返工轮数 1–5，默认 2' },
+        model: { type: 'string', description: '评审 agent 专用模型，写成 "provider/model"' },
+        reasoningEffort: { type: 'string', description: '评审思考档位' },
+        timeoutMinutes: { type: 'number', description: '评审超时分钟数' },
+        permissionPreset: { type: 'string', description: '评审权限预设' },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+  },
+  required: ['prompt'],
+  additionalProperties: false,
+}
+
+function flowTools(deps: ToolDeps): CompiledTool[] {
+  const { engine } = deps
+  const flows = deps.flowEngine
+  if (flows === undefined) return []
+  const missing = (): Error => new Error('此构建未包含编排引擎')
+  return [
+    tool({
+      name: 'flow_create',
+      description:
+        '创建一个多 Agent 编排（自动化任务中心）：一组步骤按依赖 DAG 执行，每步是一次真实 Agent 运行，' +
+        '产物落工作目录并自动喂给下游；可给步骤配 review 评审环（不通过自动返工）。' +
+        '步骤 prompt 用 {{steps.<id>.output}} / {{steps.<id>.files}} 引用上游产出，用 {{vars.X}} 取参数。' +
+        '无 schedule 的编排只在手动运行（flow_run 或面板）时执行。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '编排名称' },
+          description: { type: 'string', description: '一句话说明这个编排干什么' },
+          steps: { type: 'array', items: FLOW_STEP_SCHEMA, description: '步骤定义（至少一个，依赖成无环图）' },
+          schedule: SCHEDULE_PARAMS,
+          timeZone: { type: 'string', description: 'IANA 时区；省略时用调用方所在时区' },
+          workspaceId: { type: 'string', description: '宿主已注册工作区 id（推荐）；与 workspace 互斥' },
+          workspace: { type: 'string', description: '自定义执行文件夹绝对路径；默认用编排独立目录' },
+          permissionPreset: { type: 'string', description: '宿主权限预设；完全权限只能在面板里手动确认' },
+          vars: { type: 'object', description: '默认变量表，{{vars.X}} 的值；运行时可覆盖' },
+        },
+        required: ['name', 'steps'],
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, name: { type: 'string' }, message: { type: 'string' } },
+        required: ['id', 'name', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any, exec: any) => {
+        if (flows === undefined) throw missing()
+        const steps = await mapFlowSteps(engine, Array.isArray(args.steps) ? args.steps : [])
+        const flow = {
+          id: '',
+          name: String(args.name ?? ''),
+          description: String(args.description ?? ''),
+          steps,
+          enabled: true,
+          schedule: args.schedule === undefined || args.schedule === null ? null : scheduleFrom(args.schedule),
+          timeZone:
+            typeof args.timeZone === 'string' && args.timeZone.trim().length > 0
+              ? args.timeZone.trim()
+              : callerTimeZone(exec),
+          missedPolicy: 'skip' as const,
+          startAt: null,
+          endAt: null,
+          defaultTimeoutMinutes: 20,
+          workspaceId: typeof args.workspaceId === 'string' && args.workspaceId.trim() !== '' ? args.workspaceId.trim() : null,
+          workspace: typeof args.workspace === 'string' && args.workspace.trim() !== '' ? args.workspace.trim() : null,
+          workspaceSource: 'task-dir' as const,
+          permissionPreset: await resolvePreset(engine, args.permissionPreset),
+          permission: { approval: 'never' as const, sandbox: 'workspace-write' as const },
+          vars: varsFrom(args.vars),
+          createdAt: '',
+          updatedAt: '',
+          nextRunAt: null,
+          lastRunAt: null,
+          lastRunStatus: null,
+          lastError: null,
+        } satisfies Partial<Flow> as Flow
+        const result = flows.saveFlow(flow)
+        if (!result.ok) throw new Error(result.message)
+        const saved = result.value
+        return {
+          id: saved.id,
+          name: saved.name,
+          message: `已创建编排「${saved.name}」（${saved.steps.length} 个步骤${saved.schedule === null ? '，手动触发' : '，定时执行'}）。` +
+            '在「自动化任务 → 编排」面板可继续编辑；用 flow_run 立即执行一次。',
+        }
+      },
+    }),
+    tool({
+      name: 'flow_update',
+      description:
+        '修改一个已存在的编排（只传要改的字段）。name/description/steps/schedule/timeZone/' +
+        'workspaceId/workspace/permissionPreset/vars/enabled 均可改；steps 传数组即整组替换；' +
+        'schedule 传 null 可清掉排期改为手动触发。',
+      parameters: {
+        type: 'object',
+        properties: {
+          idOrName: { type: 'string', description: '编排 id 或名称' },
+          name: { type: 'string', description: '新名称' },
+          description: { type: 'string', description: '新一句话说明' },
+          steps: { type: 'array', items: FLOW_STEP_SCHEMA, description: '整组替换步骤定义' },
+          schedule: { ...SCHEDULE_PARAMS, description: '新排期；传 null 清除排期' },
+          timeZone: { type: 'string', description: 'IANA 时区' },
+          workspaceId: { type: 'string', description: '宿主已注册工作区 id；与 workspace 互斥' },
+          workspace: { type: 'string', description: '自定义执行文件夹绝对路径' },
+          permissionPreset: { type: 'string', description: '宿主权限预设' },
+          vars: { type: 'object', description: '替换默认变量表' },
+          enabled: { type: 'boolean', description: 'true=启用，false=暂停' },
+          missedPolicy: { type: 'string', enum: ['skip', 'catchup'], description: '错过执行策略' },
+          startAt: { type: 'string', description: '有效期开始（ISO 8601）' },
+          endAt: { type: 'string', description: '有效期结束（ISO 8601）' },
+          defaultTimeoutMinutes: { type: 'number', description: '默认运行超时（分钟）' },
+        },
+        required: ['idOrName'],
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, name: { type: 'string' }, message: { type: 'string' } },
+        required: ['id', 'name', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any) => {
+        if (flows === undefined) throw missing()
+        const existing = flows.flowByIdOrName(String(args.idOrName ?? ''))
+        if (existing === null) throw new Error(`找不到编排「${args.idOrName}」（可用 flow_list 查看）`)
+        const patch: Flow = { ...existing }
+        if (typeof args.name === 'string') patch.name = args.name
+        if (typeof args.description === 'string') patch.description = args.description
+        if (args.steps !== undefined) patch.steps = await mapFlowSteps(engine, Array.isArray(args.steps) ? args.steps : [])
+        if (args.schedule !== undefined) {
+          patch.schedule = args.schedule === null ? null : scheduleFrom(args.schedule)
+        }
+        if (typeof args.timeZone === 'string' && args.timeZone.trim() !== '') patch.timeZone = args.timeZone.trim()
+        if (typeof args.workspaceId === 'string' && args.workspaceId.trim() !== '') {
+          patch.workspaceId = args.workspaceId.trim()
+          patch.workspace = null
+          patch.workspaceSource = 'workspace'
+        }
+        if (typeof args.workspace === 'string' && args.workspace.trim() !== '') {
+          patch.workspace = args.workspace.trim()
+          patch.workspaceId = null
+          patch.workspaceSource = 'custom'
+        }
+        if (args.workspaceId === '' || args.workspace === '') {
+          // 空串 = 回到默认独立目录（task-dir）
+          patch.workspaceId = null
+          patch.workspace = null
+          patch.workspaceSource = 'task-dir'
+        }
+        if (args.permissionPreset !== undefined) patch.permissionPreset = await resolvePreset(engine, args.permissionPreset)
+        if (args.vars !== undefined) patch.vars = varsFrom(args.vars)
+        if (args.missedPolicy === 'skip' || args.missedPolicy === 'catchup') patch.missedPolicy = args.missedPolicy
+        if (typeof args.startAt === 'string') patch.startAt = args.startAt
+        if (typeof args.endAt === 'string') patch.endAt = args.endAt
+        if (typeof args.defaultTimeoutMinutes === 'number') patch.defaultTimeoutMinutes = args.defaultTimeoutMinutes
+        // Lauren P2#1: enabled 先写进 patch 再 saveFlow，保证原子性（setFlowEnabled 只是 enabled+recompute 的组合）
+        if (typeof args.enabled === 'boolean') patch.enabled = args.enabled
+        const result = flows.saveFlow(patch)
+        if (!result.ok) throw new Error(result.message)
+        return { id: existing.id, name: result.value.name, message: `编排「${result.value.name}」已更新。` }
+      },
+    }),
+    tool({
+      name: 'flow_delete',
+      description: '删除一个编排。历史运行记录会保留，便于追溯（记录里不含提示词内容）。',
+      parameters: {
+        type: 'object',
+        properties: { idOrName: { type: 'string', description: '编排 id 或名称' } },
+        required: ['idOrName'],
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { message: { type: 'string' } },
+        required: ['message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any) => {
+        if (flows === undefined) throw missing()
+        const flow = flows.flowByIdOrName(String(args.idOrName ?? ''))
+        if (flow === null) throw new Error(`找不到编排「${args.idOrName}」（可用 flow_list 查看）`)
+        const result = flows.deleteFlow(flow.id)
+        if (!result.ok) throw new Error(result.message)
+        return { message: `编排「${flow.name}」已删除（执行记录保留）。` }
+      },
+    }),
+    tool({
+      name: 'flow_list',
+      description: '列出全部编排：名称、步骤数、状态、下次执行与上次结果。',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      schema: {
+        type: 'object',
+        properties: { items: { type: 'array', items: { type: 'object' } }, message: { type: 'string' } },
+        required: ['items', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async () => {
+        if (flows === undefined) throw missing()
+        const items = flows.flows().map((flow) => ({
+          id: flow.id,
+          name: flow.name,
+          steps: flow.steps.length,
+          enabled: flow.enabled,
+          schedule: flow.schedule === null ? '手动触发' : describeScheduleShort({ schedule: flow.schedule } as Task),
+          nextRunAt: flow.nextRunAt ?? '',
+          lastRunStatus: flow.lastRunStatus ?? '',
+        }))
+        const lines = items.map(
+          (item) =>
+            `- ${item.name}（${item.id}）｜${item.steps} 步｜${item.enabled ? '已启用' : '已暂停'}｜${item.schedule}` +
+            `${item.nextRunAt === '' ? '' : `｜下次 ${item.nextRunAt}`}` +
+            `${item.lastRunStatus === '' ? '' : `｜上次 ${item.lastRunStatus}`}`,
+        )
+        return { items, message: lines.length === 0 ? '还没有编排，可用 flow_create 创建。' : lines.join('\n') }
+      },
+    }),
+    tool({
+      name: 'flow_run',
+      description: '立即执行一次编排（同一个编排同时只能跑一轮）。vars 可覆盖本次执行的变量。',
+      parameters: {
+        type: 'object',
+        properties: {
+          idOrName: { type: 'string', description: '编排 id 或名称' },
+          vars: { type: 'object', description: '本次执行的变量覆盖' },
+        },
+        required: ['idOrName'],
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { flowRunId: { type: 'string' }, message: { type: 'string' } },
+        required: ['flowRunId', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any) => {
+        if (flows === undefined) throw missing()
+        const flow = flows.flowByIdOrName(String(args.idOrName ?? ''))
+        if (flow === null) throw new Error(`找不到编排「${args.idOrName}」（可用 flow_list 查看）`)
+        const result = flows.runNow(flow.id, varsFrom(args.vars))
+        if (!result.ok) throw new Error(result.message)
+        return {
+          flowRunId: result.value.id,
+          message: `编排「${flow.name}」已启动（执行 ${result.value.id.slice(0, 8)}）。用 flow_status 看进度，flow_cancel 停止。`,
+        }
+      },
+    }),
+    tool({
+      name: 'flow_status',
+      description: '查看一次编排执行的进度：每个步骤的状态、轮次、产出摘要与错误。',
+      parameters: {
+        type: 'object',
+        properties: { flowRunId: { type: 'string', description: '编排执行 id（flow_run 返回）；省略=最近一次执行' } },
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { flowRunId: { type: 'string' }, status: { type: 'string' }, message: { type: 'string' } },
+        required: ['flowRunId', 'status', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any) => {
+        if (flows === undefined) throw missing()
+        const flowRun =
+          typeof args.flowRunId === 'string' && args.flowRunId.trim() !== ''
+            ? flows.findFlowRun(args.flowRunId.trim())
+            : flows.flowRuns()[0] ?? null
+        if (flowRun === null) throw new Error('没有可查看的编排执行记录')
+        const lines = flowRun.steps.map((step) => {
+          const extra =
+            step.status === 'succeeded'
+              ? `，产出 ${step.artifactPaths.length} 个文件`
+              : step.status === 'reviewing'
+                ? `（第 ${step.reviewRounds} 轮评审中）`
+                : step.error !== null && step.error !== ''
+                  ? `：${step.error}`
+                  : ''
+          return `- ${step.stepId}：${step.status}${step.round > 1 ? `（第 ${step.round} 轮）` : ''}${extra}`
+        })
+        const tail = flowRun.log.slice(-3).map((entry) => `[${entry.level}] ${entry.text}`)
+        return {
+          flowRunId: flowRun.id,
+          status: flowRun.status,
+          message:
+            `编排「${flowRun.flowName}」执行 ${flowRun.id.slice(0, 8)}：${flowRun.status}\n` +
+            lines.join('\n') +
+            (tail.length === 0 ? '' : `\n最新日志：\n${tail.join('\n')}`),
+        }
+      },
+    }),
+    tool({
+      name: 'flow_cancel',
+      description: '停止一次正在执行的编排：取消未完成的步骤运行，已产出的文件保留。',
+      parameters: {
+        type: 'object',
+        properties: { flowRunId: { type: 'string', description: '编排执行 id' } },
+        required: ['flowRunId'],
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { flowRunId: { type: 'string' }, message: { type: 'string' } },
+        required: ['flowRunId', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any) => {
+        if (flows === undefined) throw missing()
+        const result = flows.cancelFlowRun(String(args.flowRunId ?? ''))
+        if (!result.ok) throw new Error(result.message)
+        return { flowRunId: String(args.flowRunId), message: `已请求停止编排执行 ${String(args.flowRunId).slice(0, 8)}。` }
+      },
+    }),
+    tool({
+      name: 'flow_retry',
+      description:
+        '重试一次已结束编排里的某个步骤：该步骤与未成功的下游步骤一并重跑，' +
+        '已成功的步骤保留产出。用于单点返工，不是断点续跑。' +
+        '注意：步骤尚未结束时无法重试（报 step_not_retryable）；重试范围=该次执行已存在的步骤（运行后加入的新下游步骤不受影响）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          flowRunId: { type: 'string', description: '编排执行 id（flow_run/flow_status 返回）' },
+          stepId: { type: 'string', description: '要重试的步骤 id' },
+        },
+        required: ['flowRunId', 'stepId'],
+        additionalProperties: false,
+      },
+      schema: {
+        type: 'object',
+        properties: { flowRunId: { type: 'string' }, stepId: { type: 'string' }, message: { type: 'string' } },
+        required: ['flowRunId', 'stepId', 'message'],
+        additionalProperties: false,
+      },
+      render: (value: any) => value.message,
+      execute: async (args: any) => {
+        if (flows === undefined) throw missing()
+        const result = flows.retryStep(String(args.flowRunId ?? ''), String(args.stepId ?? ''))
+        if (!result.ok) throw new Error(result.message)
+        return {
+          flowRunId: String(args.flowRunId),
+          stepId: String(args.stepId),
+          message: `已重试步骤「${String(args.stepId)}」（编排执行 ${String(args.flowRunId).slice(0, 8)}）。`,
+        }
+      },
+    }),
+  ]
+}
+
+/** Normalize raw step args into FlowStep records (shared by create/update). */
+async function mapFlowSteps(engine: ToolDeps['engine'], rawSteps: any[]): Promise<FlowStep[]> {
+  return Promise.all(
+    rawSteps.map(
+      async (raw: any, index: number): Promise<FlowStep> => ({
+        id: String(raw.id ?? '').trim() || `step-${index + 1}`,
+        name: String(raw.name ?? '').trim() || `step-${index + 1}`,
+        prompt: String(raw.prompt ?? ''),
+        dependsOn: Array.isArray(raw.dependsOn) ? raw.dependsOn.map((dep: unknown) => String(dep)) : [],
+        onFail: raw.onFail === 'continue' ? 'continue' : 'stop',
+        ...(raw.timeoutMinutes === undefined ? {} : { timeoutMinutes: Number(raw.timeoutMinutes) }),
+        model: await resolveModel(engine, raw.model),
+        reasoningEffort: typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort : null,
+        permissionPreset: await resolvePreset(engine, raw.permissionPreset),
+        ...(raw.review === undefined || raw.review === null
+          ? {}
+          : {
+              review: {
+                prompt: String(raw.review.prompt ?? ''),
+                passMarker: String(raw.review.passMarker ?? 'PASS'),
+                maxRounds: Number(raw.review.maxRounds ?? 2),
+                model: await resolveModel(engine, raw.review.model),
+                reasoningEffort:
+                  typeof raw.review.reasoningEffort === 'string' ? raw.review.reasoningEffort : null,
+                timeoutMinutes:
+                  raw.review.timeoutMinutes === undefined ? null : Number(raw.review.timeoutMinutes),
+                permissionPreset: await resolvePreset(engine, raw.review.permissionPreset),
+              },
+            }),
+      }),
+    ),
+  )
+}
+
+function varsFrom(raw: unknown): Record<string, string> {
+  const vars: Record<string, string> = {}
+  if (raw !== null && typeof raw === 'object') {
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof key !== 'string' || key.length === 0) continue
+      vars[key] = typeof value === 'string' ? value : JSON.stringify(value)
+    }
+  }
+  return vars
 }
 
 /** Register every tool on the Host tool service; returns a disposer. */

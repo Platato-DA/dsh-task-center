@@ -11,6 +11,7 @@ import { join } from 'node:path'
 
 import { registerApi } from './host/api.ts'
 import { TaskEngine } from './host/engine.ts'
+import { FlowEngine } from './host/flow.ts'
 import { TaskStore } from './host/store.ts'
 import { registerTools } from './host/tools.ts'
 
@@ -70,6 +71,11 @@ export function apply(ctx: AnyCtx, config: Config = {}): void {
     dataRoot,
     log,
   })
+  const flowEngine = new FlowEngine(engine, store, {
+    graceSeconds: options.graceSeconds,
+    dataRoot,
+    log,
+  })
 
   ctx.effect(() => {
     // A reload can leave an older fiber of this same plugin alive in the process
@@ -85,10 +91,14 @@ export function apply(ctx: AnyCtx, config: Config = {}): void {
       }
     }
 
-    const disposeApi = registerApi(ctx, { engine, store, dataRoot, log, diagnostics: options.diagnostics })
-    const disposeTools = registerTools(ctx, { engine, ctx })
-    void engine.start().catch((error: Error) => log('error', `任务中心启动失败：${error.message}`))
-    log('info', '对话工具已注册：task_create / task_list / task_get / task_update / task_enabled / task_run / task_delete / run_list / run_cancel')
+    const disposeApi = registerApi(ctx, { engine, flowEngine, store, dataRoot, log, diagnostics: options.diagnostics })
+    const disposeTools = registerTools(ctx, { engine, flowEngine, ctx })
+    void engine.start().then(() => {
+      // The flow engine rides the task engine's change signal, so it only arms
+      // after the task engine is listening for session events.
+      flowEngine.start()
+    }).catch((error: Error) => log('error', `任务中心启动失败：${error.message}`))
+    log('info', '对话工具已注册：task_* / run_* / flow_create / flow_list / flow_run / flow_status / flow_cancel')
 
     const dispose = (): void => {
       try {
@@ -101,6 +111,7 @@ export function apply(ctx: AnyCtx, config: Config = {}): void {
       } catch {
         /* the route table may be gone on shutdown */
       }
+      flowEngine.dispose()
       engine.dispose()
     }
     const record = { dispose }

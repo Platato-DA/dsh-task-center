@@ -10,10 +10,11 @@
 import { createReadStream, realpathSync, statSync } from 'node:fs'
 import { extname, join, resolve, sep } from 'node:path'
 
-import type { ApiRequest, ApiResult } from '../shared/types.ts'
+import type { ApiErr, ApiRequest, ApiResult } from '../shared/types.ts'
 import type { TaskEngine } from './engine.ts'
+import type { FlowEngine } from './flow.ts'
 import { fail } from './engine.ts'
-import { deleteReminder, readHistory, readReminders, updateReminder } from './reminders.ts'
+import { ReminderDiagnostic, deleteReminder, readHistory, readReminders, updateReminder } from './reminders.ts'
 import type { TaskStore } from './store.ts'
 import { listTimeZones } from './time.ts'
 
@@ -40,6 +41,8 @@ const CONTENT_TYPES: Record<string, string> = {
 
 export interface ApiDeps {
   engine: TaskEngine
+  /** Orchestration engine; absent = a build that predates flows. */
+  flowEngine?: FlowEngine
   store: TaskStore
   dataRoot: string
   log: (level: 'info' | 'warn' | 'error', text: string) => void
@@ -163,6 +166,25 @@ async function handleApi(deps: ApiDeps, req: any, res: any): Promise<void> {
   sendJson(res, 200, result)
 }
 
+/**
+ * Turn a reminder failure into a transport error that keeps both halves: the
+ * stable code (localized by the UI) and the Host's own sentence (the fallback,
+ * and the detail a user needs when the two differ).
+ */
+function reminderFailure(code: string, error: unknown): ApiResult<never> {
+  const message = error instanceof Error ? error.message : String(error)
+  const key = error instanceof ReminderDiagnostic ? error.i18nKey : null
+  const detail = error instanceof ReminderDiagnostic && error.detail !== null ? error.detail : null
+  const params = detail === null ? undefined : { message: detail }
+  return {
+    ok: false,
+    code,
+    message,
+    ...(key === null ? {} : { key }),
+    ...(params === undefined ? {} : { params }),
+  }
+}
+
 async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<unknown>> {
   if (DIAGNOSTIC_OPS.has(request?.op) && deps.diagnostics !== true) {
     return fail('diagnostics_disabled', '诊断接口默认关闭；仅在明确需要时启用 diagnostics 配置')
@@ -177,7 +199,13 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
       const reminders = await readReminders(ctx)
       return {
         ok: true,
-        value: { ...snapshot, reminders: reminders.rows, reminderError: reminders.error },
+        value: {
+          ...snapshot,
+          reminders: reminders.rows,
+          reminderError: reminders.error,
+          reminderErrorCode: reminders.errorCode,
+          reminderErrorDetail: reminders.detail,
+        },
       }
     }
     case 'reminder.history': {
@@ -185,7 +213,7 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
         const history = await readHistory(ctx, request.id, request.sessionId, request.limit)
         return { ok: true, value: history }
       } catch (error) {
-        return fail('reminder_history_failed', (error as Error).message)
+        return reminderFailure('reminder_history_failed', error)
       }
     }
     case 'reminder.update': {
@@ -200,10 +228,16 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
         const reminders = await readReminders(ctx)
         return {
           ok: true,
-          value: { record, reminders: reminders.rows, reminderError: reminders.error },
+          value: {
+            record,
+            reminders: reminders.rows,
+            reminderError: reminders.error,
+            reminderErrorCode: reminders.errorCode,
+          reminderErrorDetail: reminders.detail,
+          },
         }
       } catch (error) {
-        return fail('reminder_update_failed', (error as Error).message)
+        return reminderFailure('reminder_update_failed', error)
       }
     }
     case 'reminder.delete': {
@@ -212,10 +246,16 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
         const reminders = await readReminders(ctx)
         return {
           ok: true,
-          value: { deleted: result.deleted, reminders: reminders.rows, reminderError: reminders.error },
+          value: {
+            deleted: result.deleted,
+            reminders: reminders.rows,
+            reminderError: reminders.error,
+            reminderErrorCode: reminders.errorCode,
+          reminderErrorDetail: reminders.detail,
+          },
         }
       } catch (error) {
-        return fail('reminder_delete_failed', (error as Error).message)
+        return reminderFailure('reminder_delete_failed', error)
       }
     }
     case 'task.save':
@@ -227,7 +267,8 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
     case 'task.bulk':
       return engine.bulk(request.ids, request.action)
     case 'task.duplicate':
-      return engine.duplicate(request.id)
+      // The copy suffix is UI copy: the caller sends the one for its locale.
+      return engine.duplicate(request.id, request.suffix)
     case 'run.now':
       return engine.runNow(request.id)
     case 'run.cancel':
@@ -244,6 +285,62 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
     }
     case 'runs.clear':
       return engine.clearRuns()
+    case 'flow.save': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      if (request.flow === null || typeof request.flow !== 'object') {
+        return { ok: false, code: 'invalid_flow', message: '缺少 flow 参数' }
+      }
+      return flows.engine.saveFlow(request.flow)
+    }
+    case 'flow.delete': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.deleteFlow(request.id)
+    }
+    case 'flow.enabled': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.setFlowEnabled(request.id, request.enabled)
+    }
+    case 'flow.duplicate': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.duplicateFlow(request.id, request.suffix)
+    }
+    case 'flow.run.now': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.runNow(request.id, request.vars)
+    }
+    case 'flowrun.cancel': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.cancelFlowRun(request.flowRunId)
+    }
+    case 'flowrun.step.retry': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.retryStep(request.flowRunId, request.stepId)
+    }
+    case 'flowruns.list': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return { ok: true, value: flows.engine.listFlowRuns(request.filter) }
+    }
+    case 'flowrun.detail': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      const flowRun = flows.engine.findFlowRun(request.flowRunId)
+      return flowRun === null
+        ? { ok: false, code: 'flowrun_not_found', message: '编排执行记录不存在' }
+        : { ok: true, value: flowRun }
+    }
+    case 'flowruns.clear': {
+      const flows = requireFlows(deps)
+      if (!flows.ok) return flows
+      return flows.engine.clearFlowRuns(request.flowId)
+    }
     case 'models': {
       const snapshot = await engine.snapshot()
       return { ok: true, value: snapshot.models }
@@ -377,9 +474,17 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
         { sessionId, content: [{ type: 'text', text: prompt }], mode: 'queue', requestId: `verify-chat-${Date.now()}` },
         new AbortController().signal,
       )
-      const deadline = Date.now() + 240_000
-      while (!done && Date.now() < deadline) await new Promise((resolvePromise) => setTimeout(resolvePromise, 500))
-      off?.()
+      try {
+        const deadline = Date.now() + 240_000
+        while (!done && Date.now() < deadline) await new Promise((resolvePromise) => setTimeout(resolvePromise, 500))
+      } finally {
+        off?.()
+        try {
+          await controller?.dispose?.(sessionId)
+        } catch {
+          // Diagnostic session cleanup is best-effort; never mask the op result.
+        }
+      }
       const task = deps.store.tasks.find((entry) => entry.name === name) ?? null
       return {
         ok: true,
@@ -405,6 +510,17 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
 
 
 /* -------------------------------------------------------------- transport */
+
+/**
+ * Flow ops degrade gracefully on a host build without the orchestration
+ * engine: the page hides nothing, the API answers a stable code instead.
+ */
+function requireFlows(deps: ApiDeps): { ok: true; engine: FlowEngine } | ApiErr {
+  if (deps.flowEngine === undefined) {
+    return { ok: false, code: 'flows_unavailable', message: '此构建未包含编排引擎' }
+  }
+  return { ok: true, engine: deps.flowEngine }
+}
 
 function readBody(req: any): Promise<string> {
   return new Promise((resolvePromise, reject) => {

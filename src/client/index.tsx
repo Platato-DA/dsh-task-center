@@ -1,17 +1,25 @@
 /**
- * Manager UI for the unifyed『自动化任务』page: tasks that really execute, plus
+ * Manager UI for the unified『自动化任务』page: tasks that really execute, plus
  * the Host's own Session reminders, in one list.
  *
  * Rendered through the Host's own Slots: it takes over the native panel key
  * (`schedules`), so the shipped sidebar entry keeps its id, position and label
  * and there is still exactly one visible entry. Only React is imported from the
  * shared registry.
+ *
+ * Localization follows the Host: both slot entries declare `locale: task-center`
+ * and consume the `t` the renderer hands down. That `t` changes reference on
+ * every locale revision, which is what makes an open page update in place — no
+ * remount, so a half-written draft, the open tab, filters and dialogs survive a
+ * language switch. `ctx.locale` is read for one more thing only: the active id
+ * that drives `Intl` date, weekday, duration, number and byte formatting.
  */
 
 import * as React from 'react'
 
 import type {
-  ApiResult,
+  ApiErr,
+  FlowRun,
   ReminderDelivery,
   ReminderHistory,
   ReminderRow,
@@ -23,41 +31,77 @@ import type {
   Task,
   TaskTemplate,
 } from '../shared/types.ts'
-import { describeSchedule, formatInstant } from '../host/time.ts'
+import type { Translate } from '../shared/i18n.ts'
+import {
+  MESSAGES,
+  copySuffix,
+  describeLegacyIssue,
+  describeReminderText,
+  describeRunError,
+  describeScheduleText,
+  draftTaskName,
+  joinList,
+  pluralKey,
+  presetLabel,
+  presetName,
+  reminderBannerText,
+  sessionModeLabel,
+  statusLabel,
+  templateDescription,
+  templateName,
+  triggerLabel,
+} from '../shared/i18n.ts'
+import { FlowsPanel } from './flows.tsx'
+import {
+  POLL_MS,
+  TOAST_MS,
+  type LocaleService,
+  Localized,
+  LocaleMissing,
+  adoptLocale,
+  useI18n,
+  type Notice,
+  noticeText,
+  apiNotice,
+  call,
+  C,
+  card,
+  inputStyle,
+  StatusBadge,
+  Switch,
+  Field,
+  SectionTitle,
+  Row,
+  Modal,
+  RunDetail,
+} from './ui.tsx'
 
-const API = '/dsh-task-center/api'
 /** The native panel key this page takes over, so the sidebar entry stays. */
 const NATIVE_PANEL_ID = 'schedules'
 /** The plugin's own former key, kept only so an old selection still lands here. */
 const LEGACY_PANEL_ID = 'task-center'
-const POLL_MS = 2500
+/** Dictionary namespace; the Host merges it into its own locale registry. */
+export const NS = 'task-center'
+
+/* -------------------------------------------------------------- localization */
+
+
+let localeService: LocaleService | null = null
+
 
 /* --------------------------------------------------------------- transport */
 
-async function call<T>(request: Record<string, unknown>): Promise<ApiResult<T>> {
-  try {
-    const response = await fetch(API, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(request),
-      credentials: 'same-origin',
-    })
-    return (await response.json()) as ApiResult<T>
-  } catch (error) {
-    return { ok: false, code: 'network', message: `无法连接任务中心：${(error as Error).message}` }
-  }
-}
-
-function useSnapshot(): { snapshot: StateSnapshot | null; error: string | null; reload: () => void } {
+/** A controlled message keeps its key, so it re-renders in the new language. */
+function useSnapshot(): { snapshot: StateSnapshot | null; error: ApiErr | null; reload: () => void } {
   const [snapshot, setSnapshot] = React.useState<StateSnapshot | null>(null)
-  const [error, setError] = React.useState<string | null>(null)
+  const [error, setError] = React.useState<ApiErr | null>(null)
   const load = React.useCallback(async () => {
     const result = await call<StateSnapshot>({ op: 'state' })
     if (result.ok) {
       setSnapshot(result.value)
       setError(null)
     } else {
-      setError(result.message)
+      setError(result)
     }
   }, [])
   React.useEffect(() => {
@@ -69,7 +113,7 @@ function useSnapshot(): { snapshot: StateSnapshot | null; error: string | null; 
           setSnapshot(result.value)
           setError(null)
         } else {
-          setError(result.message)
+          setError(result)
         }
       })
     }
@@ -84,50 +128,6 @@ function useSnapshot(): { snapshot: StateSnapshot | null; error: string | null; 
 }
 
 /* ------------------------------------------------------------------ tokens */
-
-const C = {
-  base: 'var(--dsw-alias-bg-base)',
-  layer1: 'var(--dsw-alias-bg-layer-1)',
-  layer2: 'var(--dsw-alias-bg-layer-2)',
-  layer3: 'var(--dsw-alias-bg-layer-3)',
-  border: 'var(--dsw-alias-border-l2)',
-  borderSoft: 'var(--dsw-alias-border-l1)',
-  label: 'var(--dsw-alias-label-primary)',
-  label2: 'var(--dsw-alias-label-secondary)',
-  label3: 'var(--dsw-alias-label-tertiary)',
-  caption: 'var(--dsw-alias-label-caption)',
-  error: 'var(--dsw-alias-label-error)',
-  brand: 'var(--dsw-alias-brand-primary)',
-  primary: 'var(--dsw-alias-button-primary-fill)',
-  primaryHover: 'var(--dsw-alias-button-primary-hover)',
-  onPrimary: 'var(--dsw-alias-label-primary-foreground)',
-  hover: 'var(--dsw-alias-interactive-bg-hover)',
-  hoverDanger: 'var(--dsw-alias-interactive-bg-hover-danger)',
-  success: 'var(--dsw-alias-state-success-primary)',
-  successSoft: 'var(--dsw-alias-state-success-tertiary)',
-  warn: 'var(--dsw-alias-state-warn-primary)',
-  warnSoft: 'var(--dsw-alias-state-warn-tertiary)',
-  danger: 'var(--dsw-alias-state-error-primary)',
-}
-
-const card: React.CSSProperties = {
-  background: C.layer1,
-  border: `1px solid ${C.borderSoft}`,
-  borderRadius: 10,
-  padding: '14px 16px',
-}
-
-const inputStyle: React.CSSProperties = {
-  font: 'inherit',
-  fontSize: 13,
-  color: C.label,
-  background: C.layer2,
-  border: `1px solid ${C.border}`,
-  borderRadius: 8,
-  padding: '6px 10px',
-  outline: 'none',
-  minWidth: 0,
-}
 
 function buttonStyle(kind: 'primary' | 'ghost' | 'danger' = 'ghost'): React.CSSProperties {
   const base: React.CSSProperties = {
@@ -151,113 +151,58 @@ function buttonStyle(kind: 'primary' | 'ghost' | 'danger' = 'ghost'): React.CSSP
 
 /* ------------------------------------------------------------------ status */
 
-const STATUS_TEXT: Record<RunStatus, string> = {
-  queued: '排队中',
-  running: '运行中',
-  'waiting-approval': '等待审批',
-  succeeded: '成功',
-  failed: '失败',
-  cancelled: '已取消',
-  timeout: '超时',
-}
-
-function statusColor(status: RunStatus): { fg: string; bg: string } {
-  switch (status) {
-    case 'succeeded':
-      return { fg: C.success, bg: C.successSoft }
-    case 'failed':
-    case 'timeout':
-      return { fg: C.error, bg: C.warnSoft }
-    case 'running':
-      return { fg: C.brand, bg: C.layer2 }
-    case 'waiting-approval':
-      return { fg: C.warn, bg: C.warnSoft }
-    default:
-      return { fg: C.label2, bg: C.layer2 }
-  }
-}
-
-const TRIGGER_TEXT: Record<RunTrigger, string> = {
-  schedule: '定时',
-  catchup: '补跑',
-  manual: '手动',
-  retry: '重试',
-}
-
-function StatusBadge({ status }: { status: RunStatus }): React.ReactElement {
-  const color = statusColor(status)
-  return (
-    <span
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 5,
-        fontSize: 11,
-        lineHeight: '18px',
-        padding: '0 8px',
-        borderRadius: 999,
-        color: color.fg,
-        background: color.bg,
-        border: `1px solid ${color.fg}22`,
-      }}
-    >
-      {STATUS_TEXT[status] ?? status}
-    </span>
-  )
-}
-
-function formatDuration(ms: number | null): string {
-  if (ms === null || !Number.isFinite(ms)) return '—'
-  if (ms < 1000) return `${ms} 毫秒`
-  const seconds = Math.round(ms / 1000)
-  if (seconds < 60) return `${seconds} 秒`
-  const minutes = Math.floor(seconds / 60)
-  const rest = seconds % 60
-  return rest === 0 ? `${minutes} 分` : `${minutes} 分 ${rest} 秒`
-}
-
-function formatBytes(size: number): string {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function shortTime(iso: string | null, timeZone: string): string {
-  if (iso === null) return '—'
-  const at = Date.parse(iso)
-  return Number.isFinite(at) ? formatInstant(at, timeZone) : '—'
-}
-
 /* -------------------------------------------------------------------- page */
 
 export function TaskCenterPage(props: Record<string, unknown>): React.ReactElement {
+  const service = localeService
+  if (service === null) return <LocaleMissing />
+  return (
+    <Localized slotT={props.t} service={service}>
+      <TaskCenterScreen uiWorkspace={props.uiWorkspace as UiWorkspace | undefined} />
+    </Localized>
+  )
+}
+
+interface UiWorkspace {
+  openSession?: (sessionId: string) => void
+  pickDirectory?: () => Promise<unknown>
+}
+
+function TaskCenterScreen(props: { uiWorkspace?: UiWorkspace }): React.ReactElement {
+  const i18n = useI18n()
+  const { t, tp, locale } = i18n
+  void locale
   const { snapshot, error, reload } = useSnapshot()
-  const [tab, setTab] = React.useState<'tasks' | 'runs'>('tasks')
+  const [tab, setTab] = React.useState<'tasks' | 'flows' | 'runs'>('tasks')
   const [statusFilter, setStatusFilter] = React.useState<'all' | 'enabled' | 'paused'>('all')
   const [query, setQuery] = React.useState('')
   const [selected, setSelected] = React.useState<string[]>([])
   const [editing, setEditing] = React.useState<Task | null>(null)
   const [templatePicker, setTemplatePicker] = React.useState(false)
   const [detailRun, setDetailRun] = React.useState<Run | null>(null)
-  const [toast, setToast] = React.useState<string | null>(null)
+  const [notice, setNotice] = React.useState<Notice | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [confirmBulk, setConfirmBulk] = React.useState(false)
+  const [confirmReminderBulk, setConfirmReminderBulk] = React.useState(false)
   const [runTaskId, setRunTaskId] = React.useState<string>('all')
   const [sourceFilter, setSourceFilter] = React.useState<'all' | 'auto' | 'reminder'>('all')
   const [pickedReminders, setPickedReminders] = React.useState<string[]>([])
   const [reminderDetail, setReminderDetail] = React.useState<ReminderRow | null>(null)
+  const [focusFlowRun, setFocusFlowRun] = React.useState<FlowRun | null>(null)
 
-  const openSession = React.useCallback((sessionId: string | null) => {
-    if (sessionId === null) return
-    const workspace = (props as { uiWorkspace?: { openSession?: (id: string) => void } }).uiWorkspace
-    workspace?.openSession?.(sessionId)
-  }, [props])
+  const openSession = React.useCallback(
+    (sessionId: string | null) => {
+      if (sessionId === null) return
+      props.uiWorkspace?.openSession?.(sessionId)
+    },
+    [props.uiWorkspace],
+  )
 
   React.useEffect(() => {
-    if (toast === null) return
-    const handle = setTimeout(() => setToast(null), 3200)
+    if (notice === null) return
+    const handle = setTimeout(() => setNotice(null), TOAST_MS)
     return () => clearTimeout(handle)
-  }, [toast])
+  }, [notice])
 
   const tasks = snapshot?.tasks ?? []
   const runs = snapshot?.runs ?? []
@@ -312,53 +257,75 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
     if (right.nextAt === null) return -1
     return left.nextAt.localeCompare(right.nextAt)
   })
-  const visibleTasks = rows
 
-  const act = async (request: Record<string, unknown>, successText?: string): Promise<void> => {
+  const act = async (request: Record<string, unknown>, success?: Notice): Promise<boolean> => {
     setBusy(true)
     const result = await call<unknown>(request)
     setBusy(false)
     if (!result.ok) {
-      setToast(result.message)
-      return
+      setNotice(apiNotice(result))
+      return false
     }
-    if (successText !== undefined) setToast(successText)
+    if (success !== undefined) setNotice(success)
+    return true
   }
 
   const startNew = (templateId: string | null): void => {
     const template = snapshot?.templates.find((entry) => entry.id === templateId) ?? null
-    setEditing(draftTask(template, zone))
+    setEditing(draftTask(template, zone, t))
     setTemplatePicker(false)
+  }
+
+  const bulk = async (action: 'enable' | 'pause' | 'delete'): Promise<void> => {
+    const count = selected.length
+    setBusy(true)
+    const succeeded = await act(
+      { op: 'task.bulk', ids: selected, action },
+      { key: pluralKey(locale, `toast.bulk${action === 'enable' ? 'Enabled' : action === 'pause' ? 'Paused' : 'Deleted'}`, count), params: { count } },
+    )
+    setBusy(false)
+    if (succeeded) setSelected([])
+    if (succeeded && action === 'delete') setConfirmBulk(false)
   }
 
   return (
     <div style={{ height: '100%', overflow: 'auto', background: C.base, color: C.label }}>
       <div style={{ maxWidth: 1040, margin: '0 auto', padding: '28px 28px 80px' }}>
-        <header style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 6 }}>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <h1 style={{ font: 'inherit', fontSize: 20, fontWeight: 600, margin: 0 }}>自动化任务</h1>
+        <header style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 6, flexWrap: 'wrap' }}>
+          <div style={{ flex: 1, minWidth: 220 }}>
+            <h1 style={{ font: 'inherit', fontSize: 20, fontWeight: 600, margin: 0 }}>{t('app.title')}</h1>
             <div style={{ fontSize: 12, color: C.label2, marginTop: 4 }}>
-              自动执行任务到点真正跑起来并落盘产物；对话提醒由原生 schedule 服务投递回原会话。当前时区 {zone}
-              {snapshot === null ? ' · 正在连接…' : ''}
+              {t('app.subtitle', { zone })}
+              {snapshot === null ? ` · ${t('app.connecting')}` : ''}
             </div>
           </div>
           <button style={buttonStyle('ghost')} onClick={() => setTemplatePicker(true)} disabled={busy}>
-            从模板新建
+            {t('action.newFromTemplate')}
           </button>
           <button style={buttonStyle('primary')} onClick={() => startNew('blank')} disabled={busy}>
-            ＋ 新建任务
+            {t('action.newTask')}
           </button>
         </header>
 
         {error !== null ? (
-          <div style={{ ...card, marginTop: 14, borderColor: C.danger, color: C.error, fontSize: 12 }}>{error}</div>
+          <div style={{ ...card, marginTop: 14, borderColor: C.danger, color: C.error, fontSize: 12 }} role="alert">
+            {error.code === 'network' ? (
+              <div>{t('error.network', { message: error.message })}</div>
+            ) : (
+              <>
+                <div>{t('error.stateFailed')}</div>
+                <div style={{ color: C.label2, marginTop: 4 }}>{error.message}</div>
+              </>
+            )}
+          </div>
         ) : null}
 
         <nav style={{ display: 'flex', gap: 18, borderBottom: `1px solid ${C.borderSoft}`, margin: '16px 0 18px' }}>
-          {(['tasks', 'runs'] as const).map((key) => (
+          {(['tasks', 'flows', 'runs'] as const).map((key) => (
             <button
               key={key}
               onClick={() => setTab(key)}
+              aria-current={tab === key ? 'page' : undefined}
               style={{
                 font: 'inherit',
                 fontSize: 13,
@@ -371,9 +338,9 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                 fontWeight: tab === key ? 600 : 400,
               }}
             >
-              {key === 'tasks' ? '任务' : '运行记录'}
+              {key === 'tasks' ? t('nav.tasks') : key === 'flows' ? t('nav.flows') : t('nav.runs')}
               <span style={{ marginLeft: 6, fontSize: 11, color: C.caption }}>
-                {key === 'tasks' ? counts.all : runs.length}
+                {key === 'tasks' ? counts.all : key === 'flows' ? (snapshot?.flows ?? []).length : runs.length}
               </span>
             </button>
           ))}
@@ -392,31 +359,38 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                   display: 'flex',
                   alignItems: 'center',
                   gap: 10,
+                  flexWrap: 'wrap',
                 }}
+                role="alert"
               >
-                <span style={{ flex: 1 }}>{reminderError}（自动任务仍可正常使用）</span>
+                <span style={{ flex: 1, minWidth: 200 }}>
+                  {reminderBannerText(
+                    reminderError,
+                    snapshot?.reminderErrorCode ?? null,
+                    snapshot?.reminderErrorDetail ?? null,
+                    t,
+                  )}
+                </span>
                 <button style={buttonStyle()} onClick={() => reload()}>
-                  重试
+                  {t('action.retry')}
                 </button>
               </div>
             ) : null}
 
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
-              <span style={{ fontSize: 12, color: C.caption }}>来源</span>
+              <span style={{ fontSize: 12, color: C.caption }}>{t('filter.source')}</span>
               {(
                 [
-                  ['all', '全部', counts.all],
-                  ['auto', '自动执行', counts.auto],
-                  ['reminder', '对话提醒', counts.reminder],
+                  ['all', t('filter.sourceAll'), counts.all],
+                  ['auto', t('filter.sourceAuto'), counts.auto],
+                  ['reminder', t('filter.sourceReminder'), counts.reminder],
                 ] as const
               ).map(([key, label, count]) => (
                 <button
                   key={key}
                   onClick={() => setSourceFilter(key)}
-                  style={{
-                    ...buttonStyle(sourceFilter === key ? 'primary' : 'ghost'),
-                    borderRadius: 999,
-                  }}
+                  aria-pressed={sourceFilter === key}
+                  style={{ ...buttonStyle(sourceFilter === key ? 'primary' : 'ghost'), borderRadius: 999 }}
                 >
                   {label} {count}
                 </button>
@@ -425,21 +399,19 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
             </div>
 
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 14 }}>
-              <span style={{ fontSize: 12, color: C.caption }}>状态</span>
+              <span style={{ fontSize: 12, color: C.caption }}>{t('filter.status')}</span>
               {(
                 [
-                  ['all', '全部', counts.all],
-                  ['enabled', '运行中', counts.enabled],
-                  ['paused', '已暂停/已结束', counts.paused],
+                  ['all', t('filter.statusAll'), counts.all],
+                  ['enabled', t('filter.statusRunning'), counts.enabled],
+                  ['paused', t('filter.statusPaused'), counts.paused],
                 ] as const
               ).map(([key, label, count]) => (
                 <button
                   key={key}
                   onClick={() => setStatusFilter(key)}
-                  style={{
-                    ...buttonStyle(statusFilter === key ? 'primary' : 'ghost'),
-                    borderRadius: 999,
-                  }}
+                  aria-pressed={statusFilter === key}
+                  style={{ ...buttonStyle(statusFilter === key ? 'primary' : 'ghost'), borderRadius: 999 }}
                 >
                   {label} {count}
                 </button>
@@ -448,8 +420,9 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索名称或提示词（两类都搜）"
-                style={{ ...inputStyle, width: 220 }}
+                placeholder={t('filter.searchPlaceholder')}
+                aria-label={t('filter.searchPlaceholder')}
+                style={{ ...inputStyle, width: 240, maxWidth: '100%' }}
               />
             </div>
 
@@ -463,78 +436,48 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                   marginBottom: 12,
                   padding: '8px 12px',
                   background: C.layer2,
+                  flexWrap: 'wrap',
                 }}
               >
                 <span style={{ fontSize: 12, color: C.label2 }}>
-                  已选 {selected.length} 项{busy ? ' · 处理中…' : ''}
+                  {tp('list.selected', selected.length)}
+                  {busy ? ` · ${t('list.processing')}` : ''}
                 </span>
                 <div style={{ flex: 1 }} />
-                <button
-                  style={buttonStyle()}
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true)
-                    await act({ op: 'task.bulk', ids: selected, action: 'enable' }, `已批量启用 ${selected.length} 个任务`)
-                    setBusy(false)
-                    setSelected([])
-                  }}
-                >
-                  批量启用
+                <button style={buttonStyle()} disabled={busy} onClick={() => void bulk('enable')}>
+                  {t('list.bulkEnable')}
                 </button>
-                <button
-                  style={buttonStyle()}
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true)
-                    await act({ op: 'task.bulk', ids: selected, action: 'pause' }, `已批量暂停 ${selected.length} 个任务`)
-                    setBusy(false)
-                    setSelected([])
-                  }}
-                >
-                  批量暂停
+                <button style={buttonStyle()} disabled={busy} onClick={() => void bulk('pause')}>
+                  {t('list.bulkPause')}
                 </button>
                 {confirmBulk ? (
                   <>
-                    <span style={{ fontSize: 12, color: C.error }}>删除 {selected.length} 个任务？历史记录会保留</span>
-                    <button
-                      style={buttonStyle('danger')}
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true)
-                        await act({ op: 'task.bulk', ids: selected, action: 'delete' }, `已批量删除 ${selected.length} 个任务`)
-                        setBusy(false)
-                        setSelected([])
-                        setConfirmBulk(false)
-                      }}
-                    >
-                      {busy ? '删除中…' : '确认批量删除'}
+                    <span style={{ fontSize: 12, color: C.error }}>{tp('list.bulkDeleteConfirm', selected.length)}</span>
+                    <button style={buttonStyle('danger')} disabled={busy} onClick={() => void bulk('delete')}>
+                      {busy ? t('list.bulkDeleting') : t('list.bulkConfirmDelete')}
                     </button>
                     <button style={buttonStyle()} disabled={busy} onClick={() => setConfirmBulk(false)}>
-                      取消
+                      {t('action.cancel')}
                     </button>
                   </>
                 ) : (
                   <button style={buttonStyle('danger')} disabled={busy} onClick={() => setConfirmBulk(true)}>
-                    批量删除
+                    {t('list.bulkDelete')}
                   </button>
                 )}
               </div>
             ) : null}
 
-            {visibleTasks.length === 0 ? (
+            {rows.length === 0 ? (
               <div style={{ ...card, textAlign: 'center', padding: '44px 20px', color: C.label2 }}>
                 <div style={{ fontSize: 13, marginBottom: 6 }}>
-                  {counts.all === 0
-                    ? '还没有任务。可以新建自动任务，或让对话里的 Agent 帮你创建。'
-                    : '没有符合筛选条件的任务。'}
+                  {counts.all === 0 ? t('list.emptyNoTasks') : t('list.emptyNoMatch')}
                 </div>
-                <div style={{ fontSize: 12, color: C.caption }}>
-                  自动任务会在设定时间用你指定的模型、在指定文件夹里真正执行并留下产物；对话提醒只把消息投递回原会话。
-                </div>
+                <div style={{ fontSize: 12, color: C.caption }}>{t('list.emptyHint')}</div>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {visibleTasks.map((row) =>
+                {rows.map((row) =>
                   row.kind === 'auto' ? (
                     <TaskCard
                       key={row.key}
@@ -547,13 +490,16 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                           checked ? [...current, row.task.id] : current.filter((id) => id !== row.task.id),
                         )
                       }
-                      onToggle={() =>
-                        void act({ op: 'task.enabled', id: row.task.id, enabled: !row.task.enabled })
-                      }
-                      onRun={() => void act({ op: 'run.now', id: row.task.id }, '已加入运行队列')}
+                      onToggle={() => void act({ op: 'task.enabled', id: row.task.id, enabled: !row.task.enabled })}
+                      onRun={() => void act({ op: 'run.now', id: row.task.id }, { key: 'toast.queued' })}
                       onEdit={() => setEditing(row.task)}
-                      onDuplicate={() => void act({ op: 'task.duplicate', id: row.task.id }, '已复制任务')}
-                      onDelete={() => void act({ op: 'task.delete', id: row.task.id }, '已删除任务')}
+                      onDuplicate={() =>
+                        void act(
+                          { op: 'task.duplicate', id: row.task.id, suffix: copySuffix(locale) },
+                          { key: 'toast.duplicated' },
+                        )
+                      }
+                      onDelete={() => void act({ op: 'task.delete', id: row.task.id }, { key: 'toast.deleted' })}
                       onOpenRuns={() => {
                         setTab('runs')
                         setQuery('')
@@ -569,9 +515,7 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                       checked={pickedReminders.includes(row.reminder.id)}
                       onCheck={(checked) =>
                         setPickedReminders((current) =>
-                          checked
-                            ? [...current, row.reminder.id]
-                            : current.filter((id) => id !== row.reminder.id),
+                          checked ? [...current, row.reminder.id] : current.filter((id) => id !== row.reminder.id),
                         )
                       }
                       onOpen={() => setReminderDetail(row.reminder)}
@@ -582,7 +526,7 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                           id: row.reminder.id,
                           sessionId: row.reminder.sessionId,
                         })
-                        setToast(result.ok ? '已删除提醒' : result.message)
+                        setNotice(result.ok ? { key: 'toast.reminderDeleted' } : apiNotice(result))
                         if (result.ok) {
                           setPickedReminders((current) => current.filter((id) => id !== row.reminder.id))
                           reload()
@@ -606,49 +550,76 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
                   flexWrap: 'wrap',
                 }}
               >
-                <span style={{ fontSize: 12, color: C.label2 }}>
-                  已选 {pickedReminders.length} 条对话提醒 · 原生提醒不支持批量启用/暂停，删除会逐条执行并汇报结果
+                <span style={{ fontSize: 12, color: C.label2, flex: 1, minWidth: 220 }}>
+                  {tp('reminder.selection', pickedReminders.length)}
                 </span>
-                <div style={{ flex: 1 }} />
-                <button
-                  style={buttonStyle('danger')}
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true)
-                    const done: string[] = []
-                    const failed: string[] = []
-                    for (const id of pickedReminders) {
-                      const row = reminders.find((entry) => entry.id === id)
-                      if (row === undefined) {
-                        failed.push(`${id}：已不在列表里`)
-                        continue
-                      }
-                      const result = await call<unknown>({
-                        op: 'reminder.delete',
-                        id: row.id,
-                        sessionId: row.sessionId,
-                      })
-                      if (result.ok) done.push(row.title)
-                      else failed.push(`${row.title}：${result.message}`)
-                    }
-                    setBusy(false)
-                    setPickedReminders([])
-                    reload()
-                    setToast(
-                      failed.length === 0
-                        ? `已删除 ${done.length} 条提醒`
-                        : `删除 ${done.length} 条，失败 ${failed.length} 条：${failed.join('；')}`,
-                    )
-                  }}
-                >
-                  批量删除提醒 {pickedReminders.length}
-                </button>
+                {confirmReminderBulk ? (
+                  <>
+                    <span style={{ fontSize: 12, color: C.error }}>{tp('reminder.bulkDeleteConfirm', pickedReminders.length)}</span>
+                    <button
+                      style={buttonStyle('danger')}
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true)
+                        setConfirmReminderBulk(false)
+                        const done: string[] = []
+                        const failed: string[] = []
+                        const results = await Promise.allSettled(
+                          pickedReminders.map(async (id) => {
+                            const row = reminders.find((entry) => entry.id === id)
+                            if (row === undefined) return { ok: false, label: t('toast.reminderGone', { id }) }
+                            const result = await call<unknown>({ op: 'reminder.delete', id: row.id, sessionId: row.sessionId })
+                            return { ok: result.ok, label: reminderTitle(row, t), code: result.ok ? null : (result as { code?: string }).code }
+                          }),
+                        )
+                        for (const outcome of results) {
+                          if (outcome.status === 'fulfilled' && outcome.value.ok) done.push(outcome.value.label)
+                          else {
+                            const label = outcome.status === 'fulfilled' ? outcome.value.label : '?'
+                            const code = outcome.status === 'fulfilled' ? (outcome.value.code ?? '') : ''
+                            failed.push(`${label}${t('list.detailSeparator')}${code || t('error.unknown')}`)
+                          }
+                        }
+                        setBusy(false)
+                        setPickedReminders([])
+                        reload()
+                        setNotice(
+                          failed.length === 0
+                            ? { key: pluralKey(locale, 'toast.remindersDeleted', done.length), params: { count: done.length } }
+                            : {
+                                key: 'toast.remindersPartial',
+                                params: { done: done.length, failed: failed.length, detail: joinList(failed, locale) },
+                              },
+                        )
+                      }}
+                    >
+                      {busy ? t('list.bulkDeleting') : t('list.bulkConfirmDelete')}
+                    </button>
+                    <button style={buttonStyle()} disabled={busy} onClick={() => setConfirmReminderBulk(false)}>
+                      {t('action.cancel')}
+                    </button>
+                  </>
+                ) : (
+                  <button style={buttonStyle('danger')} disabled={busy} onClick={() => setConfirmReminderBulk(true)}>
+                    {t('reminder.bulkDelete', { count: pickedReminders.length })}
+                  </button>
+                )}
                 <button style={buttonStyle()} disabled={busy} onClick={() => setPickedReminders([])}>
-                  取消选择
+                  {t('action.clearSelection')}
                 </button>
               </div>
             ) : null}
           </>
+        ) : tab === 'flows' ? (
+          <FlowsPanel
+            snapshot={snapshot}
+            zone={zone}
+            busy={busy}
+            setBusy={setBusy}
+            onNotify={(next) => setNotice(next)}
+            focusRun={focusFlowRun}
+            onFocusRun={setFocusFlowRun}
+          />
         ) : (
           <RunsView
             runs={runs}
@@ -657,24 +628,55 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
             taskId={runTaskId}
             onTaskId={setRunTaskId}
             onDetail={(run) => setDetailRun(run)}
-            onRetry={(run) => void act({ op: 'run.retry', runId: run.id }, '已重新提交')}
-            onCancel={(run) => void act({ op: 'run.cancel', runId: run.id }, '已请求停止')}
-            onClear={() => void act({ op: 'runs.clear' }, '已清空运行记录')}
+            onRetry={(run) => void act({ op: 'run.retry', runId: run.id }, { key: 'toast.retried' })}
+            onCancel={(run) => void act({ op: 'run.cancel', runId: run.id }, { key: 'toast.stopRequested' })}
+            onClear={() => void act({ op: 'runs.clear' }, { key: 'toast.runsCleared' })}
           />
         )}
       </div>
 
       {templatePicker ? (
-        <Modal title="从模板新建" onClose={() => setTemplatePicker(false)}>
+        <Modal title={t('template.pickerTitle')} onClose={() => setTemplatePicker(false)}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontSize: 11, color: C.caption, lineHeight: 1.5 }}>{t('template.note')}</div>
             {(snapshot?.templates ?? []).map((template) => (
               <button
                 key={template.id}
                 onClick={() => startNew(template.id)}
                 style={{ ...card, textAlign: 'left', cursor: 'pointer', background: C.layer2, border: `1px solid ${C.border}` }}
               >
-                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{template.name}</div>
-                <div style={{ fontSize: 12, color: C.label2, lineHeight: 1.5 }}>{template.description}</div>
+                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{templateName(template, t)}</div>
+                <div style={{ fontSize: 12, color: C.label2, lineHeight: 1.5 }}>{templateDescription(template, t)}</div>
+                {template.task.prompt.trim() === '' ? null : (
+                  <div style={{ marginTop: 8 }}>
+                    <div style={{ fontSize: 11, color: C.caption, marginBottom: 4 }}>{t('template.command')}</div>
+                    {(() => {
+                      // The stored prompt is user-facing evidence of what will run: show it
+                      // verbatim (Chinese in this release) instead of machine-translating it.
+                      const prompt = template.task.prompt.trim()
+                      const shown = prompt.length > 160 ? `${prompt.slice(0, 160)}…` : prompt
+                      return (
+                        <pre
+                          style={{
+                            margin: 0,
+                            fontFamily: 'var(--ds-font-family-code, monospace)',
+                            fontSize: 11,
+                            lineHeight: 1.5,
+                            color: C.label2,
+                            background: 'var(--dsw-alias-markdown-code-block)',
+                            borderRadius: 6,
+                            padding: '6px 8px',
+                            whiteSpace: 'pre-wrap',
+                            maxHeight: 96,
+                            overflow: 'auto',
+                          }}
+                        >
+                          {shown}
+                        </pre>
+                      )
+                    })()}
+                  </div>
+                )}
               </button>
             ))}
           </div>
@@ -685,21 +687,47 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
         <TaskForm
           task={editing}
           snapshot={snapshot}
-          uiWorkspace={props.uiWorkspace as { pickDirectory?: () => Promise<unknown> } | undefined}
+          uiWorkspace={props.uiWorkspace}
           onReload={reload}
           onClose={() => setEditing(null)}
-          onSaved={(saved, notice) => {
+          onSaved={(saved, savedNotice) => {
             setEditing(null)
-            setToast(
-              notice ??
-                `已保存「${saved.name}」${saved.nextRunAt === null ? '' : `，下次 ${formatInstant(Date.parse(saved.nextRunAt), saved.timeZone)}（${saved.timeZone}）`}`,
+            setNotice(
+              savedNotice ?? {
+                key: 'toast.savedTaskNext',
+                params: { name: saved.name },
+                at: saved.nextRunAt,
+                atZone: saved.timeZone,
+              },
             )
           }}
         />
       ) : null}
 
       {detailRun !== null ? (
-        <RunDetail run={detailRun} zone={zone} onClose={() => setDetailRun(null)} onOpenSession={openSession} />
+        <RunDetail
+          run={detailRun}
+          zone={zone}
+          onClose={() => setDetailRun(null)}
+          onOpenSession={openSession}
+          onOpenFlowRun={(flowRunId) => {
+            const open = (found: FlowRun | undefined): void => {
+              if (found === undefined) return
+              setDetailRun(null)
+              setTab('flows')
+              setFocusFlowRun(found)
+            }
+            const found = (snapshot?.flowRuns ?? []).find((row) => row.id === flowRunId)
+            if (found !== undefined) {
+              open(found)
+              return
+            }
+            // Pruned runs may not sit in the snapshot; fetch the record directly.
+            void call<FlowRun>({ op: 'flowrun.detail', flowRunId }).then((result) => {
+              open(result.ok ? result.value : undefined)
+            })
+          }}
+        />
       ) : null}
 
       {reminderDetail === null ? null : (
@@ -707,18 +735,21 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
           reminder={reminderDetail}
           zone={zone}
           onClose={() => setReminderDetail(null)}
-          onToast={(text) => setToast(text)}
+          onToast={(next) => setNotice(next)}
           onChanged={() => reload()}
         />
       )}
 
-      {toast !== null ? (
+      {notice !== null ? (
         <div
+          role="status"
+          aria-live="polite"
           style={{
             position: 'fixed',
             left: '50%',
             bottom: 28,
             transform: 'translateX(-50%)',
+            maxWidth: 'min(720px, calc(100vw - 48px))',
             background: 'var(--dsw-alias-toast-bg)',
             color: 'var(--dsw-alias-toast-label)',
             fontSize: 12,
@@ -728,11 +759,16 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
             boxShadow: '0 6px 24px rgba(0,0,0,.18)',
           }}
         >
-          {toast}
+          {noticeText(notice, i18n)}
         </div>
       ) : null}
     </div>
   )
+}
+
+/** Native reminder titles are user data; a missing one is a UI placeholder. */
+function reminderTitle(row: ReminderRow, t: Translate): string {
+  return row.titleMissing || row.title === '' ? t('reminder.unnamed') : row.title
 }
 
 /* --------------------------------------------------------------- task card */
@@ -756,40 +792,32 @@ interface TaskCardProps {
  * scheduler will act on — a label that promises isolation the engine does not
  * deliver is worse than no label.
  */
-function modelLabel(task: Task): string {
-  if (task.model === null) return '模型：未固化（跟随宿主默认）'
+function modelLabel(task: Task, t: Translate): string {
+  if (task.model === null) return t('card.modelDefault')
   const effort = task.reasoningEffort === null ? '' : ` · ${task.reasoningEffort}`
-  return `模型：${task.model.provider}/${task.model.model}${effort}`
+  return t('card.model', { model: `${task.model.provider}/${task.model.model}${effort}` })
 }
 
-function workspaceLabel(task: Task): string {
-  if (task.workspaceId !== null) return task.workspace ?? `工作区 ${task.workspaceId}`
-  if (task.workspace !== null && task.workspace.trim() !== '') return `${task.workspace}（未登记）`
-  return '任务独立目录'
+function workspaceLabel(task: Task, t: Translate): string {
+  if (task.workspaceId !== null) return task.workspace ?? t('card.workspace', { id: task.workspaceId })
+  if (task.workspace !== null && task.workspace.trim() !== '') {
+    return t('card.workspaceUnregistered', { path: task.workspace })
+  }
+  return t('card.taskDir')
 }
 
-const PRESET_LABELS: Record<string, string> = {
-  'read-only': '仅可查看',
-  'workspace-write': '工作区内修改',
-  'danger-full-access': '完全权限',
-}
-
-/** Host catalog names may be raw keys; the native UI shows localized titles. */
-function presetLabel(entry: { value: string; name: string }): string {
-  const mapped = PRESET_LABELS[entry.value]
-  return entry.name === entry.value && mapped !== undefined ? mapped : entry.name
-}
-
-function permissionLabel(task: Task): string {
-  if (task.permissionPreset !== null) return `权限：${PRESET_LABELS[task.permissionPreset] ?? task.permissionPreset}`
-  return `权限：旧组合（${task.permission.sandbox} / ${task.permission.approval}）`
+function permissionLabel(task: Task, t: Translate): string {
+  if (task.permissionPreset !== null) return presetName(task.permissionPreset, t)
+  return t('preset.legacy', { sandbox: task.permission.sandbox, approval: task.permission.approval })
 }
 
 function TaskCard(props: TaskCardProps): React.ReactElement {
+  const { t, when, locale } = useI18n()
   const { task } = props
   const [confirming, setConfirming] = React.useState(false)
   const next = task.nextRunAt === null ? null : Date.parse(task.nextRunAt)
   const overdue = next !== null && next < Date.now()
+  const issues = task.legacyIssueDetails ?? []
   return (
     <div style={{ ...card, opacity: task.enabled ? 1 : 0.72 }}>
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
@@ -797,6 +825,7 @@ function TaskCard(props: TaskCardProps): React.ReactElement {
           type="checkbox"
           checked={props.checked}
           onChange={(event) => props.onCheck(event.target.checked)}
+          aria-label={task.name}
           style={{ marginTop: 4, accentColor: C.brand }}
         />
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -812,39 +841,57 @@ function TaskCard(props: TaskCardProps): React.ReactElement {
                 lineHeight: '18px',
               }}
             >
-              {task.enabled ? '已启用' : '已暂停'}
+              {task.enabled ? t('card.enabled') : t('card.paused')}
             </span>
             {task.sessionMode === 'persistent' ? (
               <span style={{ fontSize: 11, color: C.label2, border: `1px solid ${C.border}`, borderRadius: 999, padding: '0 8px', lineHeight: '18px' }}>
-                持续会话
+                {sessionModeLabel('persistent', t)}
               </span>
             ) : null}
-            <span style={{ fontSize: 11, color: C.caption }}>{modelLabel(task)}</span>
-            <span style={{ fontSize: 11, color: C.caption }}>{permissionLabel(task)}</span>
+            <span style={{ fontSize: 11, color: C.caption }}>{modelLabel(task, t)}</span>
+            <span style={{ fontSize: 11, color: C.caption }}>{permissionLabel(task, t)}</span>
           </div>
           <div style={{ fontSize: 12, color: C.label2, marginTop: 6, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-            <span>规则：{describeSchedule(task.schedule, task.timeZone)}</span>
-            <span>下次：{task.enabled ? `${shortTime(task.nextRunAt, task.timeZone)}（${task.timeZone}）` : '已暂停'}</span>
-            <span>文件夹：{workspaceLabel(task)}</span>
+            <span>{t('card.rule', { rule: describeScheduleText(task.schedule, task.timeZone, { locale, t }) })}</span>
+            <span>
+              {t('card.next', {
+                value: task.enabled
+                  ? `${when(task.nextRunAt, task.timeZone)} (${task.timeZone})`
+                  : t('card.validityPaused'),
+              })}
+            </span>
+            <span>{t('card.folder', { value: workspaceLabel(task, t) })}</span>
           </div>
-          {task.legacyIssues.length === 0 ? null : (
+          {task.legacyIssues.length === 0 && issues.length === 0 ? null : (
             <div style={{ fontSize: 11, color: C.warn, marginTop: 4, lineHeight: 1.6 }}>
-              需要确认：{task.legacyIssues.join('；')}
+              {t('card.needsConfirm', {
+                issues:
+                  issues.length > 0
+                    ? issues.map((issue) => describeLegacyIssue(issue, t)).join(t('list.joinSeparator'))
+                    : task.legacyIssues.join(t('list.joinSeparator')),
+              })}
             </div>
           )}
           <div style={{ fontSize: 12, color: C.caption, marginTop: 4, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-            <span>漏跑策略：{task.missedPolicy === 'catchup' ? '补跑最近一次' : '跳过'}</span>
-            <span>超时：{task.timeoutMinutes} 分钟</span>
-            <span>重试：{task.maxRetries} 次</span>
-            <span>有效期：{task.startAt === null && task.endAt === null ? '长期' : `${shortTime(task.startAt, task.timeZone)} → ${shortTime(task.endAt, task.timeZone)}`}</span>
+            <span>{t('card.missedPolicy', { value: task.missedPolicy === 'catchup' ? t('form.catchup') : t('form.skip') })}</span>
+            <span>{t('card.timeout', { minutes: task.timeoutMinutes })}</span>
+            <span>{t('card.retries', { count: task.maxRetries })}</span>
+            <span>
+              {t('card.validity', {
+                value:
+                  task.startAt === null && task.endAt === null
+                    ? t('card.validityForever')
+                    : `${when(task.startAt, task.timeZone)} → ${when(task.endAt, task.timeZone)}`,
+              })}
+            </span>
           </div>
           {task.lastError !== null ? (
             <div style={{ fontSize: 12, color: C.error, marginTop: 6, background: C.warnSoft, borderRadius: 6, padding: '4px 8px' }}>
-              上次异常：{task.lastError.message}
+              {t('card.lastError', { message: task.lastError.message })}
             </div>
           ) : null}
           {overdue && task.enabled ? (
-            <div style={{ fontSize: 11, color: C.warn, marginTop: 6 }}>计划时间已过，等待调度循环处理</div>
+            <div style={{ fontSize: 11, color: C.warn, marginTop: 6 }}>{t('card.overdue')}</div>
           ) : null}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -854,68 +901,35 @@ function TaskCard(props: TaskCardProps): React.ReactElement {
 
       <div style={{ display: 'flex', gap: 8, marginTop: 12, paddingLeft: 26, flexWrap: 'wrap' }}>
         <button style={buttonStyle('primary')} onClick={props.onRun} disabled={props.busy}>
-          立即运行
+          {t('action.runNow')}
         </button>
         <button style={buttonStyle()} onClick={props.onEdit} disabled={props.busy}>
-          编辑
+          {t('action.edit')}
         </button>
         <button style={buttonStyle()} onClick={props.onDuplicate} disabled={props.busy}>
-          复制
+          {t('action.duplicate')}
         </button>
         <button style={buttonStyle()} onClick={props.onOpenRuns}>
-          查看记录
+          {t('action.viewRuns')}
         </button>
         <div style={{ flex: 1 }} />
         {confirming ? (
           <>
-            <span style={{ fontSize: 12, color: C.label2, alignSelf: 'center' }}>删除任务（保留历史记录）？</span>
+            <span style={{ fontSize: 12, color: C.label2, alignSelf: 'center' }}>{t('card.deleteConfirm')}</span>
             <button style={buttonStyle('danger')} onClick={props.onDelete}>
-              确认删除
+              {t('action.confirmDelete')}
             </button>
             <button style={buttonStyle()} onClick={() => setConfirming(false)}>
-              取消
+              {t('action.cancel')}
             </button>
           </>
         ) : (
           <button style={buttonStyle('danger')} onClick={() => setConfirming(true)}>
-            删除
+            {t('action.delete')}
           </button>
         )}
       </div>
     </div>
-  )
-}
-
-function Switch({ on, onToggle }: { on: boolean; onToggle: () => void }): React.ReactElement {
-  return (
-    <button
-      onClick={onToggle}
-      title={on ? '点击暂停' : '点击启用'}
-      style={{
-        width: 38,
-        height: 22,
-        borderRadius: 999,
-        border: `1px solid ${on ? 'transparent' : C.border}`,
-        background: on ? C.success : C.layer3,
-        position: 'relative',
-        cursor: 'pointer',
-        transition: 'background 140ms ease',
-        padding: 0,
-      }}
-    >
-      <span
-        style={{
-          position: 'absolute',
-          top: 2,
-          left: on ? 18 : 2,
-          width: 16,
-          height: 16,
-          borderRadius: '50%',
-          background: 'var(--dsw-alias-switch-thumb, #fff)',
-          transition: 'left 140ms ease',
-        }}
-      />
-    </button>
   )
 }
 
@@ -934,7 +948,11 @@ interface RunsViewProps {
   onTaskId: (taskId: string) => void
 }
 
+const RUN_STATUSES: RunStatus[] = ['queued', 'running', 'waiting-approval', 'succeeded', 'failed', 'cancelled', 'timeout']
+const RUN_TRIGGERS: RunTrigger[] = ['schedule', 'catchup', 'manual', 'retry']
+
 function RunsView(props: RunsViewProps): React.ReactElement {
+  const { t, when, duration } = useI18n()
   const [status, setStatus] = React.useState<RunStatus | 'all'>('all')
   const [trigger, setTrigger] = React.useState<RunTrigger | 'all'>('all')
   const taskId = props.taskId
@@ -947,24 +965,39 @@ function RunsView(props: RunsViewProps): React.ReactElement {
   return (
     <>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14, alignItems: 'center' }}>
-        <select style={inputStyle} value={status} onChange={(event) => setStatus(event.target.value as RunStatus | 'all')}>
-          <option value="all">全部状态</option>
-          {(Object.keys(STATUS_TEXT) as RunStatus[]).map((key) => (
+        <select
+          style={inputStyle}
+          value={status}
+          aria-label={t('run.field.status')}
+          onChange={(event) => setStatus(event.target.value as RunStatus | 'all')}
+        >
+          <option value="all">{t('filter.allStatuses')}</option>
+          {RUN_STATUSES.map((key) => (
             <option key={key} value={key}>
-              {STATUS_TEXT[key]}
+              {statusLabel(key, t)}
             </option>
           ))}
         </select>
-        <select style={inputStyle} value={trigger} onChange={(event) => setTrigger(event.target.value as RunTrigger | 'all')}>
-          <option value="all">全部触发方式</option>
-          {(Object.keys(TRIGGER_TEXT) as RunTrigger[]).map((key) => (
+        <select
+          style={inputStyle}
+          value={trigger}
+          aria-label={t('run.field.trigger')}
+          onChange={(event) => setTrigger(event.target.value as RunTrigger | 'all')}
+        >
+          <option value="all">{t('filter.allTriggers')}</option>
+          {RUN_TRIGGERS.map((key) => (
             <option key={key} value={key}>
-              {TRIGGER_TEXT[key]}
+              {triggerLabel(key, t)}
             </option>
           ))}
         </select>
-        <select style={inputStyle} value={taskId} onChange={(event) => props.onTaskId(event.target.value)}>
-          <option value="all">全部任务</option>
+        <select
+          style={inputStyle}
+          value={taskId}
+          aria-label={t('filter.allTasks')}
+          onChange={(event) => props.onTaskId(event.target.value)}
+        >
+          <option value="all">{t('filter.allTasks')}</option>
           {props.tasks.map((task) => (
             <option key={task.id} value={task.id}>
               {task.name}
@@ -973,52 +1006,58 @@ function RunsView(props: RunsViewProps): React.ReactElement {
         </select>
         <div style={{ flex: 1 }} />
         <button style={buttonStyle()} onClick={props.onClear}>
-          清空已结束记录
+          {t('action.clearFinished')}
         </button>
       </div>
 
       {filtered.length === 0 ? (
         <div style={{ ...card, textAlign: 'center', padding: '40px 20px', color: C.label2, fontSize: 13 }}>
-          还没有运行记录。
+          {t('runs.empty')}
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {filtered.map((run) => (
-            <div key={run.id} style={{ ...card, padding: '10px 14px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <StatusBadge status={run.status} />
-                <span style={{ fontSize: 13, fontWeight: 500 }}>{run.taskName}</span>
-                <span style={{ fontSize: 11, color: C.caption, border: `1px solid ${C.border}`, borderRadius: 999, padding: '0 7px', lineHeight: '17px' }}>
-                  {TRIGGER_TEXT[run.trigger] ?? run.trigger}
-                </span>
-                {run.attempt > 1 ? <span style={{ fontSize: 11, color: C.caption }}>第 {run.attempt} 次</span> : null}
-                <div style={{ flex: 1 }} />
-                <span style={{ fontSize: 11, color: C.label2 }}>{shortTime(run.startedAt ?? run.createdAt, props.zone)}</span>
-                <span style={{ fontSize: 11, color: C.caption }}>{formatDuration(run.durationMs)}</span>
-                <button style={buttonStyle()} onClick={() => props.onDetail(run)}>
-                  详情
-                </button>
-                {run.status === 'running' || run.status === 'queued' || run.status === 'waiting-approval' ? (
-                  <button style={buttonStyle('danger')} onClick={() => props.onCancel(run)}>
-                    停止
+          {filtered.map((run) => {
+            const error = describeRunError(run.error, t)
+            return (
+              <div key={run.id} style={{ ...card, padding: '10px 14px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <StatusBadge status={run.status} />
+                  <span style={{ fontSize: 13, fontWeight: 500 }}>{run.taskName}</span>
+                  <span style={{ fontSize: 11, color: C.caption, border: `1px solid ${C.border}`, borderRadius: 999, padding: '0 7px', lineHeight: '17px' }}>
+                    {triggerLabel(run.trigger, t)}
+                  </span>
+                  {run.attempt > 1 ? <span style={{ fontSize: 11, color: C.caption }}>{t('runs.attempt', { attempt: run.attempt })}</span> : null}
+                  <div style={{ flex: 1 }} />
+                  <span style={{ fontSize: 11, color: C.label2 }}>{when(run.startedAt ?? run.createdAt, props.zone)}</span>
+                  <span style={{ fontSize: 11, color: C.caption }}>{duration(run.durationMs)}</span>
+                  <button style={buttonStyle()} onClick={() => props.onDetail(run)}>
+                    {t('action.details')}
                   </button>
-                ) : (
-                  <button style={buttonStyle()} onClick={() => props.onRetry(run)}>
-                    重跑
-                  </button>
-                )}
-              </div>
-              {run.error !== null ? (
-                <div style={{ fontSize: 12, color: C.error, marginTop: 6 }}>{run.error.message}</div>
-              ) : null}
-              {run.artifacts.length > 0 ? (
-                <div style={{ fontSize: 11, color: C.label2, marginTop: 6 }}>
-                  产物 {run.artifacts.length}：{run.artifacts.slice(0, 2).map((item) => item.path.split('/').pop()).join('、')}
-                  {run.artifacts.length > 2 ? ' …' : ''}
+                  {run.status === 'running' || run.status === 'queued' || run.status === 'waiting-approval' ? (
+                    <button style={buttonStyle('danger')} onClick={() => props.onCancel(run)}>
+                      {t('action.stop')}
+                    </button>
+                  ) : (
+                    <button style={buttonStyle()} onClick={() => props.onRetry(run)}>
+                      {t('action.rerun')}
+                    </button>
+                  )}
                 </div>
-              ) : null}
-            </div>
-          ))}
+                {error.text === '' ? null : (
+                  <div style={{ fontSize: 12, color: C.error, marginTop: 6 }}>{error.text}</div>
+                )}
+                {(run.artifacts ?? []).length > 0 ? (
+                  <div style={{ fontSize: 11, color: C.label2, marginTop: 6 }}>
+                    {t('runs.artifacts', {
+                      count: (run.artifacts ?? []).length,
+                      names: (run.artifacts ?? []).slice(0, 2).map((item) => item.path.split('/').pop()).join(', '),
+                    })}
+                    {(run.artifacts ?? []).length > 2 ? t('runs.artifactsMore') : ''}
+                  </div>
+                ) : null}
+              </div>
+            )
+          })}
         </div>
       )}
     </>
@@ -1027,236 +1066,18 @@ function RunsView(props: RunsViewProps): React.ReactElement {
 
 /* -------------------------------------------------------------- run detail */
 
-const LIVE_STATUSES: RunStatus[] = ['queued', 'running', 'waiting-approval']
 
-function RunDetail(props: {
-  run: Run
-  zone: string
-  onClose: () => void
-  onOpenSession: (sessionId: string | null) => void
-}): React.ReactElement {
-  // The record on screen keeps following the Host while it is still live, so
-  // status, tool list and artifacts fill in without closing the dialog.
-  const [run, setRun] = React.useState<Run>(props.run)
-  React.useEffect(() => {
-    setRun(props.run)
-  }, [props.run])
-  React.useEffect(() => {
-    if (!LIVE_STATUSES.includes(run.status)) return
-    let alive = true
-    const tick = (): void => {
-      void call<Run>({ op: 'run.detail', runId: run.id }).then((result) => {
-        if (alive && result.ok) setRun(result.value)
-      })
-    }
-    const handle = setInterval(tick, 1500)
-    return () => {
-      alive = false
-      clearInterval(handle)
-    }
-  }, [run.id, run.status])
-  return (
-    <Modal title={`运行详情 · ${run.taskName}`} onClose={props.onClose} wide>
-      <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: '8px 12px', fontSize: 12 }}>
-        <Field label="状态">
-          <StatusBadge status={run.status} />
-        </Field>
-        <Field label="触发方式">{TRIGGER_TEXT[run.trigger] ?? run.trigger}</Field>
-        <Field label="计划时间">{shortTime(run.scheduledFor, props.zone)}</Field>
-        <Field label="开始时间">{shortTime(run.startedAt, props.zone)}</Field>
-        <Field label="结束时间">{shortTime(run.endedAt, props.zone)}</Field>
-        <Field label="耗时">{formatDuration(run.durationMs)}</Field>
-        <Field label="超时设置">{run.timeoutMinutes === undefined ? (run.startedAt === null ? '—（尚未开始）' : '—（旧记录未保存）') : `${run.timeoutMinutes} 分钟`}</Field>
-        <Field label="截止时间">{shortTime(run.timeoutAt ?? null, props.zone)}</Field>
-        <Field label="会话模式">{run.sessionMode === 'persistent' ? '持续会话' : '独立会话'}</Field>
-        <Field label="实际模型">
-          {run.modelSnapshot === null
-            ? '—'
-            : `${run.modelSnapshot.provider}/${run.modelSnapshot.model}${run.modelSnapshot.reasoningEffort === null ? '' : ` · ${run.modelSnapshot.reasoningEffort}`}`}
-        </Field>
-        <Field label="权限预设">{run.permissionPreset ?? '旧组合'}</Field>
-        <Field label="执行会话">
-          {run.sessionId === null ? (
-            '—'
-          ) : (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <code style={{ fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 11 }}>{run.sessionId}</code>
-              <button style={buttonStyle()} onClick={() => props.onOpenSession(run.sessionId)}>
-                打开会话
-              </button>
-            </span>
-          )}
-        </Field>
-      </div>
-
-      {run.error !== null ? (
-        <section style={{ marginTop: 16 }}>
-          <SectionTitle>错误</SectionTitle>
-          <div style={{ fontSize: 12, color: C.error, background: C.warnSoft, borderRadius: 8, padding: '8px 10px', whiteSpace: 'pre-wrap' }}>
-            {run.error.message}
-            {run.error.code === null ? '' : `（${run.error.code}）`}
-          </div>
-        </section>
-      ) : null}
-
-      <section style={{ marginTop: 16 }}>
-        <SectionTitle>产物（{run.artifacts.length}）</SectionTitle>
-        {run.artifacts.length === 0 ? (
-          <div style={{ fontSize: 12, color: C.label2 }}>本次运行没有在工作文件夹里写入文件。</div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {run.artifacts.map((artifact) => (
-              <div key={artifact.path} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                <a
-                  href={`/dsh-task-center/artifact?runId=${encodeURIComponent(run.id)}&path=${encodeURIComponent(artifact.path)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{ color: C.brand, textDecoration: 'none', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                  title={artifact.path}
-                >
-                  {artifact.path.split('/').pop()}
-                </a>
-                <span style={{ fontSize: 11, color: C.caption }}>{formatBytes(artifact.size)}</span>
-                <span style={{ fontSize: 11, color: C.caption, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={artifact.path}>
-                  {artifact.path}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {run.tools.length > 0 ? (
-        <section style={{ marginTop: 16 }}>
-          <SectionTitle>调用的工具（{run.tools.length}）</SectionTitle>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {run.tools.map((tool) => (
-              <span key={tool.name} style={{ fontSize: 11, background: C.layer2, border: `1px solid ${C.border}`, borderRadius: 6, padding: '2px 7px' }}>
-                {tool.name}
-              </span>
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {run.output !== null ? (
-        <section style={{ marginTop: 16 }}>
-          <SectionTitle>输出</SectionTitle>
-          <pre
-            style={{
-              fontFamily: 'var(--ds-font-family-code, monospace)',
-              fontSize: 11,
-              lineHeight: 1.6,
-              background: 'var(--dsw-alias-markdown-code-block)',
-              borderRadius: 8,
-              padding: '10px 12px',
-              margin: 0,
-              whiteSpace: 'pre-wrap',
-              maxHeight: 260,
-              overflow: 'auto',
-            }}
-          >
-            {run.output}
-          </pre>
-        </section>
-      ) : null}
-
-      <section style={{ marginTop: 16 }}>
-        <SectionTitle>执行日志</SectionTitle>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 220, overflow: 'auto' }}>
-          {run.log.map((entry, index) => (
-            <div key={`${entry.at}-${index}`} style={{ display: 'flex', gap: 8, fontSize: 11 }}>
-              <span style={{ color: C.caption, flexShrink: 0 }}>{shortTime(entry.at, props.zone).slice(11)}</span>
-              <span style={{ color: entry.level === 'error' ? C.error : entry.level === 'warn' ? C.warn : C.label2 }}>{entry.text}</span>
-            </div>
-          ))}
-        </div>
-      </section>
-    </Modal>
-  )
-}
-
-function Field(props: { label: string; children: React.ReactNode }): React.ReactElement {
-  return (
-    <>
-      <div style={{ color: C.label2 }}>{props.label}</div>
-      <div style={{ minWidth: 0 }}>{props.children}</div>
-    </>
-  )
-}
-
-function SectionTitle(props: { children: React.ReactNode }): React.ReactElement {
-  return (
-    <div style={{ fontSize: 11, color: C.label3, textTransform: 'uppercase', letterSpacing: '.04em', marginBottom: 6 }}>
-      {props.children}
-    </div>
-  )
-}
 
 /* ------------------------------------------------------------------- modal */
 
-function Modal(props: {
-  title: string
-  children: React.ReactNode
-  onClose: () => void
-  wide?: boolean
-}): React.ReactElement {
-  React.useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') props.onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [props])
-  return (
-    <div
-      onClick={props.onClose}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'var(--dsw-alias-bg-mask-1, rgba(0,0,0,.32))',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 24,
-        zIndex: 50,
-      }}
-    >
-      <div
-        onClick={(event) => event.stopPropagation()}
-        style={{
-          width: props.wide === true ? 720 : 560,
-          maxWidth: '100%',
-          maxHeight: '86vh',
-          overflow: 'auto',
-          background: C.layer1,
-          color: C.label,
-          border: `1px solid ${C.border}`,
-          borderRadius: 14,
-          boxShadow: '0 24px 64px rgba(0,0,0,.28)',
-          padding: 20,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', marginBottom: 14 }}>
-          <div style={{ fontSize: 15, fontWeight: 600, flex: 1 }}>{props.title}</div>
-          <button style={buttonStyle()} onClick={props.onClose}>
-            关闭
-          </button>
-        </div>
-        {props.children}
-      </div>
-    </div>
-  )
-}
-
 /* --------------------------------------------------------------- task form */
 
-function draftTask(template: TaskTemplate | null, zone: string): Task {
+function draftTask(template: TaskTemplate | null, zone: string, t: Translate): Task {
   const base: Partial<Task> = template === null ? {} : template.task
   const nowIso = new Date().toISOString()
   return {
     id: '',
-    name: base.name ?? '新任务',
+    name: base.name ?? draftTaskName(template, t),
     prompt: base.prompt ?? '',
     attachments: [],
     model: base.model ?? null,
@@ -1293,13 +1114,15 @@ function draftTask(template: TaskTemplate | null, zone: string): Task {
 function TaskForm(props: {
   task: Task
   snapshot: StateSnapshot | null
-  uiWorkspace?: { pickDirectory?: () => Promise<unknown> }
+  uiWorkspace?: UiWorkspace
   onReload?: () => void
   onClose: () => void
-  onSaved: (task: Task, notice?: string) => void
+  onSaved: (task: Task, notice?: Notice) => void
 }): React.ReactElement {
+  const i18n = useI18n()
+  const { t, weekday } = i18n
   const [draft, setDraft] = React.useState<Task>(() => structuredClone(props.task))
-  const [error, setError] = React.useState<string | null>(null)
+  const [error, setError] = React.useState<Notice | null>(null)
   const [saving, setSaving] = React.useState(false)
   const [zones, setZones] = React.useState<string[]>([])
   const models = props.snapshot?.models ?? []
@@ -1322,15 +1145,15 @@ function TaskForm(props: {
   const workspacePathHint =
     draft.workspaceId !== null ? (workspaces.find((entry) => entry.id === draft.workspaceId)?.path ?? draft.workspace) : draft.workspace
   const permissionHint =
-    draft.permissionPreset === null
-      ? null
-      : (() => {
-          const entry = permissions.find((candidate) => candidate.value === draft.permissionPreset)
-          return entry === undefined ? draft.permissionPreset : presetLabel(entry)
-        })()
-  const permissionError = draft.permissionPreset !== null && permissions.length > 0 && permissionHint === draft.permissionPreset
-    ? '这个预设已经不在宿主目录里，请重新选择'
-    : null
+    draft.permissionPreset === null ? null : presetLabelValue(permissions, draft.permissionPreset, t)
+  const permissionError =
+    draft.permissionPreset !== null && permissions.length > 0 && permissionHint === draft.permissionPreset
+      ? t('preset.unknown')
+      : null
+
+  const patch = (next: Partial<Task>): void => setDraft((current) => ({ ...current, ...next }))
+  const patchSchedule = (next: Partial<Task['schedule']>): void =>
+    setDraft((current) => ({ ...current, schedule: { ...current.schedule, ...next } }))
 
   // "Choose another folder" must go through the Host: only a registered
   // workspace gives the scheduler a path it can keep in sync after a rename.
@@ -1338,9 +1161,7 @@ function TaskForm(props: {
     setError(null)
     try {
       const ui = props.uiWorkspace
-      if (ui === undefined || typeof ui.pickDirectory !== 'function') {
-        throw new Error('当前宿主没有目录选择器，请直接填写绝对路径')
-      }
+      if (ui === undefined || typeof ui.pickDirectory !== 'function') throw new Error(t('form.noPicker'))
       const picked = await ui.pickDirectory()
       const path =
         typeof picked === 'string'
@@ -1348,13 +1169,13 @@ function TaskForm(props: {
           : typeof (picked as { path?: unknown } | null)?.path === 'string'
             ? String((picked as { path: string }).path)
             : ''
-      if (path.trim() === '') throw new Error('宿主没有返回目录路径，请直接填写绝对路径')
+      if (path.trim() === '') throw new Error(t('form.noPath'))
       const created = await call<{ workspaceId: string; path: string }>({ op: 'workspace.create', path: path.trim() })
       if (!created.ok) throw new Error(created.message)
       patch({ workspaceId: created.value.workspaceId, workspace: created.value.path })
       props.onReload?.()
     } catch (caught) {
-      setError((caught as Error).message)
+      setError({ raw: (caught as Error).message })
     }
   }
 
@@ -1364,16 +1185,12 @@ function TaskForm(props: {
     })
   }, [])
 
-  const patch = (next: Partial<Task>): void => setDraft((current) => ({ ...current, ...next }))
-  const patchSchedule = (next: Partial<Task['schedule']>): void =>
-    setDraft((current) => ({ ...current, schedule: { ...current.schedule, ...next } }))
-
   const save = async (): Promise<void> => {
     setSaving(true)
     const result = await call<Task>({ op: 'task.save', task: draft })
     setSaving(false)
     if (!result.ok) {
-      setError(result.message)
+      setError(apiNotice(result))
       return
     }
     props.onSaved(result.value)
@@ -1385,42 +1202,50 @@ function TaskForm(props: {
     const saved = await call<Task>({ op: 'task.save', task: draft })
     if (!saved.ok) {
       setSaving(false)
-      setError(`保存失败：${saved.message}`)
+      setError({ key: 'form.saveFailed', params: { message: saved.message }, raw: saved.message })
       return
     }
     const started = await call<Run>({ op: 'run.now', id: saved.value.id })
     setSaving(false)
     if (!started.ok) {
       // Saved but not started: keep the dialog open with the real reason.
-      setError(`已保存「${saved.value.name}」，但启动失败：${started.message}`)
+      setError({
+        key: 'form.startedFail',
+        params: { name: saved.value.name, message: started.message },
+        raw: started.message,
+      })
       return
     }
-    props.onSaved(saved.value, `已保存并开始运行（运行 ${started.value.id}，状态 ${STATUS_TEXT[started.value.status] ?? started.value.status}）`)
+    props.onSaved(saved.value, {
+      key: 'toast.savedAndStarted',
+      params: { run: started.value.id, status: statusLabel(started.value.status, t) },
+      raw: started.value.id,
+    })
   }
 
   return (
-    <Modal title={props.task.id === '' ? '新建定时任务' : '编辑定时任务'} onClose={props.onClose} wide>
+    <Modal title={props.task.id === '' ? t('form.newTitle') : t('form.editTitle')} onClose={props.onClose} wide>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <Row label="任务名称">
+        <Row label={t('form.name')}>
           <input
             style={{ ...inputStyle, width: '100%' }}
             value={draft.name}
             onChange={(event) => patch({ name: event.target.value })}
-            placeholder="例如：AI 新闻 HTML 日报"
+            placeholder={t('form.namePlaceholder')}
           />
         </Row>
 
-        <Row label="任务提示词">
+        <Row label={t('form.prompt')}>
           <textarea
             style={{ ...inputStyle, width: '100%', minHeight: 120, resize: 'vertical', lineHeight: 1.6 }}
             value={draft.prompt}
             onChange={(event) => patch({ prompt: event.target.value })}
-            placeholder="到点后要真正执行的指令。写清楚要产出的文件与格式。"
+            placeholder={t('form.promptPlaceholder')}
           />
         </Row>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <Row label="模型">
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+          <Row label={t('form.model')}>
             <select
               style={{ ...inputStyle, width: '100%' }}
               value={draft.model === null ? '' : `${draft.model.provider}/${draft.model.model}`}
@@ -1434,7 +1259,7 @@ function TaskForm(props: {
                 patch({ model: { provider: provider ?? '', model: rest.join('/') } })
               }}
             >
-              <option value="">跟随默认模型</option>
+              <option value="">{t('form.modelDefault')}</option>
               {models.map((entry) => {
                 const value = `${entry.provider}/${entry.model}`
                 return (
@@ -1445,7 +1270,7 @@ function TaskForm(props: {
               })}
             </select>
           </Row>
-          <Row label="工作文件夹">
+          <Row label={t('form.workspace')}>
             <select
               style={{ ...inputStyle, width: '100%' }}
               value={workspaceKind === 'workspace' ? `ws:${draft.workspaceId ?? ''}` : workspaceKind === 'custom' ? 'custom' : 'task-dir'}
@@ -1464,68 +1289,68 @@ function TaskForm(props: {
                 patch({ workspaceId: id, workspace: entry?.path ?? draft.workspace })
               }}
             >
-              <option value="task-dir">任务独立目录（插件自动创建）</option>
+              <option value="task-dir">{t('form.workspaceTaskDir')}</option>
               {workspaces.map((entry) => (
                 <option key={entry.id} value={`ws:${entry.id}`}>
                   {entry.title} — {entry.path}
                 </option>
               ))}
-              <option value="custom">自定义路径（未登记为宿主工作区）</option>
+              <option value="custom">{t('form.workspaceCustom')}</option>
             </select>
             {workspaceKind === 'custom' ? (
-              <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+              <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
                 <input
-                  style={{ ...inputStyle, flex: 1 }}
+                  style={{ ...inputStyle, flex: 1, minWidth: 160 }}
                   value={draft.workspace ?? ''}
                   onChange={(event) => patch({ workspace: event.target.value.trim() === '' ? null : event.target.value, workspaceId: null })}
-                  placeholder="绝对路径"
+                  placeholder={t('form.workspacePathPlaceholder')}
                 />
                 <button style={buttonStyle()} onClick={() => void pickFolder()}>
-                  选择其他文件夹…
+                  {t('action.pickFolder')}
                 </button>
               </div>
             ) : null}
             <div style={{ fontSize: 11, color: C.caption, lineHeight: 1.5 }}>
               {workspaceKind === 'workspace'
-                ? '会按宿主登记的工作区解析真实路径；工作区改名或移动后按宿主最新路径执行，被删除时会明确报错，不会悄悄换目录。'
+                ? t('form.workspaceHintWorkspace')
                 : workspaceKind === 'custom'
-                  ? '这是一条原始路径，没有登记为宿主工作区：目录被移走时任务会直接失败，不会自动改用其它目录。'
-                  : '插件会在自己的数据目录下为本任务建一个独立文件夹，产物只写在这里。'}
-              {workspacePathHint === null ? '' : ` 当前：${workspacePathHint}`}
+                  ? t('form.workspaceHintCustom')
+                  : t('form.workspaceHintTaskDir')}
+              {workspacePathHint === null ? '' : t('form.workspaceCurrent', { path: workspacePathHint })}
             </div>
           </Row>
         </div>
 
         {reasoningOptions.length > 0 ? (
-          <Row label={`思考档位（${selectedEntry?.label ?? ''} 支持）`}>
+          <Row label={t('form.reasoning', { model: selectedEntry?.label ?? '' })}>
             <select
               style={{ ...inputStyle, width: '100%' }}
               value={draft.reasoningEffort ?? ''}
               onChange={(event) => patch({ reasoningEffort: event.target.value === '' ? null : event.target.value })}
             >
-              <option value="">跟随模型默认</option>
+              <option value="">{t('form.reasoningDefault')}</option>
               {reasoningOptions.map((effort) => (
                 <option key={effort.id} value={effort.id} title={effort.description ?? ''}>
                   {effort.name}
-                  {selectedEntry?.reasoning?.defaultEffort === effort.id ? '（默认）' : ''}
+                  {selectedEntry?.reasoning?.defaultEffort === effort.id ? t('form.reasoningSuffix') : ''}
                 </option>
               ))}
             </select>
           </Row>
         ) : null}
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-          <Row label="会话模式">
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+          <Row label={t('form.sessionMode')}>
             <select
               style={{ ...inputStyle, width: '100%' }}
               value={draft.sessionMode}
               onChange={(event) => patch({ sessionMode: event.target.value as Task['sessionMode'] })}
             >
-              <option value="independent">独立会话（每次新建）</option>
-              <option value="persistent">持续会话（复用专属会话）</option>
+              <option value="independent">{t('session.independentCreate')}</option>
+              <option value="persistent">{t('session.persistentReuse')}</option>
             </select>
           </Row>
-          <Row label="任务时区">
+          <Row label={t('form.timeZone')}>
             <input
               style={{ ...inputStyle, width: '100%' }}
               list="dsh-task-center-timezones"
@@ -1541,22 +1366,22 @@ function TaskForm(props: {
         </div>
 
         <div style={{ borderTop: `1px solid ${C.borderSoft}`, paddingTop: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>调度配置</div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <Row label="重复方式">
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>{t('form.schedule')}</div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+            <Row label={t('form.repeat')}>
               <select
                 style={{ ...inputStyle, width: '100%' }}
                 value={draft.schedule.kind}
                 onChange={(event) => patchSchedule({ kind: event.target.value as Task['schedule']['kind'] })}
               >
-                <option value="once">单次</option>
-                <option value="interval">固定间隔</option>
-                <option value="daily">每天</option>
-                <option value="weekly">每周</option>
-                <option value="cron">Cron 表达式</option>
+                <option value="once">{t('reminder.typeAt')}</option>
+                <option value="interval">{t('reminder.typeEvery')}</option>
+                <option value="daily">{t('reminder.typeDaily')}</option>
+                <option value="weekly">{t('reminder.typeWeekly')}</option>
+                <option value="cron">{t('reminder.cronExpr')}</option>
               </select>
             </Row>
-            <Row label="时间 / 表达式">
+            <Row label={t('form.timeOrExpr')}>
               {draft.schedule.kind === 'once' ? (
                 <input
                   type="datetime-local"
@@ -1572,7 +1397,7 @@ function TaskForm(props: {
                   style={{ ...inputStyle, width: '100%' }}
                   value={draft.schedule.everyMinutes ?? 60}
                   onChange={(event) => patchSchedule({ everyMinutes: Number(event.target.value) })}
-                  placeholder="间隔分钟数"
+                  placeholder={t('form.intervalPlaceholder')}
                 />
               ) : null}
               {draft.schedule.kind === 'daily' || draft.schedule.kind === 'weekly' ? (
@@ -1595,15 +1420,15 @@ function TaskForm(props: {
           </div>
 
           {draft.schedule.kind === 'weekly' ? (
-            <Row label="每周哪几天">
+            <Row label={t('form.weekdays')}>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {['一', '二', '三', '四', '五', '六', '日'].map((label, index) => {
-                  const day = index + 1
+                {[1, 2, 3, 4, 5, 6, 7].map((day) => {
                   const active = (draft.schedule.weekdays ?? []).includes(day)
                   return (
                     <button
                       key={day}
                       style={buttonStyle(active ? 'primary' : 'ghost')}
+                      aria-pressed={active}
                       onClick={() => {
                         const current = new Set(draft.schedule.weekdays ?? [])
                         if (current.has(day)) current.delete(day)
@@ -1611,7 +1436,7 @@ function TaskForm(props: {
                         patchSchedule({ weekdays: [...current].sort((a, b) => a - b) })
                       }}
                     >
-                      周{label}
+                      {weekday(day)}
                     </button>
                   )
                 })}
@@ -1619,8 +1444,8 @@ function TaskForm(props: {
             </Row>
           ) : null}
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 12 }}>
-            <Row label="有效期">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, marginTop: 12 }}>
+            <Row label={t('form.validity')}>
               <select
                 style={{ ...inputStyle, width: '100%' }}
                 value={draft.startAt === null && draft.endAt === null ? 'forever' : 'window'}
@@ -1634,25 +1459,25 @@ function TaskForm(props: {
                   patch({ startAt: start.toISOString(), endAt: end.toISOString() })
                 }}
               >
-                <option value="forever">长期有效</option>
-                <option value="window">指定期限</option>
+                <option value="forever">{t('form.forever')}</option>
+                <option value="window">{t('form.window')}</option>
               </select>
             </Row>
-            <Row label="错过时的处理">
+            <Row label={t('form.missed')}>
               <select
                 style={{ ...inputStyle, width: '100%' }}
                 value={draft.missedPolicy}
                 onChange={(event) => patch({ missedPolicy: event.target.value as Task['missedPolicy'] })}
               >
-                <option value="catchup">开机后补跑最近一次</option>
-                <option value="skip">直接跳过</option>
+                <option value="catchup">{t('form.catchup')}</option>
+                <option value="skip">{t('form.skip')}</option>
               </select>
             </Row>
           </div>
 
           {draft.startAt !== null || draft.endAt !== null ? (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 12 }}>
-              <Row label="开始于">
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, marginTop: 12 }}>
+              <Row label={t('form.startAt')}>
                 <input
                   type="datetime-local"
                   style={{ ...inputStyle, width: '100%' }}
@@ -1660,7 +1485,7 @@ function TaskForm(props: {
                   onChange={(event) => patch({ startAt: fromZoneInput(event.target.value, draft.timeZone) })}
                 />
               </Row>
-              <Row label="结束于">
+              <Row label={t('form.endAt')}>
                 <input
                   type="datetime-local"
                   style={{ ...inputStyle, width: '100%' }}
@@ -1671,8 +1496,8 @@ function TaskForm(props: {
             </div>
           ) : null}
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12, marginTop: 12 }}>
-            <Row label="失败重试">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12, marginTop: 12 }}>
+            <Row label={t('form.retries')}>
               <input
                 type="number"
                 min={0}
@@ -1682,7 +1507,7 @@ function TaskForm(props: {
                 onChange={(event) => patch({ maxRetries: Number(event.target.value) })}
               />
             </Row>
-            <Row label="运行超时（分钟）">
+            <Row label={t('form.timeout')}>
               <input
                 type="number"
                 min={1}
@@ -1691,22 +1516,22 @@ function TaskForm(props: {
                 onChange={(event) => patch({ timeoutMinutes: Number(event.target.value) })}
               />
             </Row>
-            <Row label="状态">
+            <Row label={t('form.status')}>
               <select
                 style={{ ...inputStyle, width: '100%' }}
                 value={draft.enabled ? 'on' : 'off'}
                 onChange={(event) => patch({ enabled: event.target.value === 'on' })}
               >
-                <option value="on">启用</option>
-                <option value="off">暂停</option>
+                <option value="on">{t('form.enabled')}</option>
+                <option value="off">{t('form.paused')}</option>
               </select>
             </Row>
           </div>
         </div>
 
         <div style={{ borderTop: `1px solid ${C.borderSoft}`, paddingTop: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>权限（宿主原生三档）</div>
-          <Row label="权限预设">
+          <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>{t('form.permissions')}</div>
+          <Row label={t('form.permissionPreset')}>
             <select
               style={{ ...inputStyle, width: '100%' }}
               value={draft.permissionPreset ?? ''}
@@ -1723,30 +1548,32 @@ function TaskForm(props: {
                 patch({ permissionPreset: value, permissionSource: 'preset' })
               }}
             >
-              {draft.permissionPreset === null ? (
-                <option value="">（未选择预设 · 当前沿用旧组合）</option>
-              ) : null}
+              {draft.permissionPreset === null ? <option value="">{t('form.permissionNone')}</option> : null}
               {permissions.map((entry) => (
                 <option key={entry.value} value={entry.value}>
-                  {presetLabel(entry)}
+                  {presetLabel(entry, t)}
                   {entry.description === undefined ? '' : ` — ${entry.description}`}
                 </option>
               ))}
             </select>
             <div style={{ fontSize: 11, color: C.caption, lineHeight: 1.5 }}>
-              预设只应用到本任务的会话，不改动其它会话或宿主默认权限。当前：
-              {permissionHint === null ? '旧组合（沙箱 ' + draft.permission.sandbox + ' / 审批 ' + draft.permission.approval + '）' : permissionHint}
+              {t('form.permissionHint', {
+                value:
+                  permissionHint === null
+                    ? t('preset.legacy', { sandbox: draft.permission.sandbox, approval: draft.permission.approval })
+                    : permissionHint,
+              })}
             </div>
             {permissionError === null ? null : (
               <div style={{ fontSize: 11, color: C.warn, marginTop: 4 }}>{permissionError}</div>
             )}
             {pendingFull ? (
               <div style={{ marginTop: 10, border: `1px solid ${C.warn}`, borderRadius: 8, padding: '10px 12px', background: C.warnSoft }}>
-                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>确认启用完全权限？</div>
+                <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{t('form.fullAccessTitle')}</div>
                 <div style={{ fontSize: 11, color: C.label2, lineHeight: 1.6, marginBottom: 8 }}>
-                  该任务会在无人值守的情况下拥有完全文件与命令权限，没有任何审批拦截。原生界面对这一档同样要求确认。
+                  {t('form.fullAccessBody')}
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     style={buttonStyle('primary')}
                     onClick={() => {
@@ -1754,10 +1581,10 @@ function TaskForm(props: {
                       setPendingFull(false)
                     }}
                   >
-                    我已了解风险，并愿意继续
+                    {t('form.fullAccessAccept')}
                   </button>
                   <button style={buttonStyle()} onClick={() => setPendingFull(false)}>
-                    取消
+                    {t('action.cancel')}
                   </button>
                 </div>
               </div>
@@ -1765,7 +1592,7 @@ function TaskForm(props: {
           </Row>
         </div>
 
-        <Row label="参考附件（每行一个绝对路径；这是写进提示词的文件引用，不是聊天里的原生附件）">
+        <Row label={t('form.attachments')}>
           <textarea
             style={{ ...inputStyle, width: '100%', minHeight: 54, resize: 'vertical', lineHeight: 1.5 }}
             value={draft.attachments.join('\n')}
@@ -1776,17 +1603,21 @@ function TaskForm(props: {
           />
         </Row>
 
-        {error !== null ? <div style={{ fontSize: 12, color: C.error }}>{error}</div> : null}
+        {error !== null ? (
+          <div style={{ fontSize: 12, color: C.error }} role="alert">
+            {noticeText(error, i18n)}
+          </div>
+        ) : null}
 
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', paddingTop: 4 }}>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', paddingTop: 4, flexWrap: 'wrap' }}>
           <button style={buttonStyle()} onClick={props.onClose}>
-            取消
+            {t('action.cancel')}
           </button>
           <button style={buttonStyle()} onClick={() => void runLater()} disabled={saving}>
-            保存并立即运行
+            {t('action.saveRun')}
           </button>
           <button style={buttonStyle('primary')} onClick={() => void save()} disabled={saving}>
-            {saving ? '保存中…' : '保存'}
+            {saving ? t('action.saving') : t('action.save')}
           </button>
         </div>
       </div>
@@ -1794,13 +1625,10 @@ function TaskForm(props: {
   )
 }
 
-function Row(props: { label: string; children: React.ReactNode }): React.ReactElement {
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-      <div style={{ fontSize: 11, color: C.label2 }}>{props.label}</div>
-      {props.children}
-    </div>
-  )
+/** The hint for a saved preset id, or the id itself when the Host dropped it. */
+function presetLabelValue(permissions: { value: string; name: string }[], value: string, t: Translate): string {
+  const entry = permissions.find((candidate) => candidate.value === value)
+  return entry === undefined ? value : presetLabel(entry, t)
 }
 
 /** Render an instant as the wall clock of `timeZone`, in the `<input>` shape. */
@@ -1855,10 +1683,7 @@ function offsetAt(instant: number, timeZone: string): number {
   return asUtc - instant
 }
 
-
 /* ------------------------------------------------------- native reminders */
-
-const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日']
 
 function sourceBadge(source: 'auto' | 'reminder'): React.CSSProperties {
   return {
@@ -1884,11 +1709,13 @@ interface ReminderCardProps {
 }
 
 function ReminderCard(props: ReminderCardProps): React.ReactElement {
+  const { t, locale, when } = useI18n()
   const { reminder } = props
   const [confirming, setConfirming] = React.useState(false)
   const next = reminder.scheduledAt === '' ? null : Date.parse(reminder.scheduledAt)
   const overdue = reminder.status === 'active' && next !== null && next < Date.now()
   const color = reminder.status === 'active' ? C.warn : C.label2
+  const title = reminderTitle(reminder, t)
   return (
     <div style={{ ...card, background: C.layer1 }}>
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10 }}>
@@ -1896,22 +1723,27 @@ function ReminderCard(props: ReminderCardProps): React.ReactElement {
           type="checkbox"
           checked={props.checked}
           onChange={(event) => props.onCheck(event.target.checked)}
+          aria-label={title}
           style={{ marginTop: 4, accentColor: C.brand }}
         />
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 14, fontWeight: 600 }}>{reminder.title}</span>
-            <span style={sourceBadge('reminder')}>对话提醒</span>
-            <span style={{ fontSize: 11, color }}>{reminder.status === 'active' ? '投递中' : '已结束'}</span>
-            {overdue ? <span style={{ fontSize: 11, color: C.warn }}>已过触发时间，等待投递</span> : null}
+            <span style={{ fontSize: 14, fontWeight: 600 }}>{title}</span>
+            <span style={sourceBadge('reminder')}>{t('reminder.badge')}</span>
+            <span style={{ fontSize: 11, color }}>{reminder.status === 'active' ? t('reminder.statusActive') : t('reminder.statusInactive')}</span>
+            {overdue ? <span style={{ fontSize: 11, color: C.warn }}>{t('reminder.overdue')}</span> : null}
           </div>
-          <div style={{ fontSize: 12, color: C.label2, marginTop: 6 }}>规则：{reminder.rule}</div>
-          <div style={{ fontSize: 12, color: C.label2, marginTop: 2 }}>
-            下次：{reminder.scheduledAt === '' ? '—' : shortTime(reminder.scheduledAt, reminder.timeZone ?? props.zone)}
-            {reminder.timeZone === null ? '' : `（${reminder.timeZone}）`}
+          <div style={{ fontSize: 12, color: C.label2, marginTop: 6 }}>
+            {t('reminder.rule', { rule: describeReminderText(reminder, props.zone, { locale, t }) })}
           </div>
           <div style={{ fontSize: 12, color: C.label2, marginTop: 2 }}>
-            投递到会话：
+            {t('reminder.next', {
+              time: reminder.scheduledAt === '' ? '—' : when(reminder.scheduledAt, reminder.timeZone ?? props.zone),
+              zone: reminder.timeZone === null ? '' : ` (${reminder.timeZone})`,
+            })}
+          </div>
+          <div style={{ fontSize: 12, color: C.label2, marginTop: 2 }}>
+            {t('reminder.deliverTo')}
             <button
               style={{
                 font: 'inherit',
@@ -1925,17 +1757,15 @@ function ReminderCard(props: ReminderCardProps): React.ReactElement {
               disabled={reminder.sessionId === ''}
               onClick={() => props.onOpenSession(reminder.sessionId)}
             >
-              {reminder.sessionId === '' ? '（未知会话）' : reminder.sessionId}
+              {reminder.sessionId === '' ? t('reminder.unknownSession') : reminder.sessionId}
             </button>
           </div>
-          <div style={{ fontSize: 11, color: C.caption, marginTop: 4 }}>
-            原生提醒只负责把消息投递回原会话，不产生执行记录与产物；「已投递」不等于「已执行」。
-          </div>
+          <div style={{ fontSize: 11, color: C.caption, marginTop: 4 }}>{t('reminder.note')}</div>
         </div>
       </div>
       <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
         <button style={buttonStyle()} onClick={props.onOpen} disabled={props.busy}>
-          投递记录 / 编辑
+          {t('reminder.openHistory')}
         </button>
         <span
           style={{
@@ -1944,24 +1774,24 @@ function ReminderCard(props: ReminderCardProps): React.ReactElement {
             cursor: 'not-allowed',
             background: 'transparent',
           }}
-          title="原生提醒没有启用/暂停状态，暂停请删除提醒或改用自动执行任务"
+          title={t('reminder.pauseTitle')}
           aria-disabled="true"
         >
-          暂停（原生不支持）
+          {t('reminder.pauseDisabled')}
         </span>
         {confirming ? (
           <>
-            <span style={{ fontSize: 12, color: C.error }}>删除这条提醒？已排队的消息不会撤回</span>
+            <span style={{ fontSize: 12, color: C.error }}>{t('reminder.deleteConfirm')}</span>
             <button style={buttonStyle('danger')} disabled={props.busy} onClick={props.onDelete}>
-              确认删除
+              {t('action.confirmDelete')}
             </button>
             <button style={buttonStyle()} disabled={props.busy} onClick={() => setConfirming(false)}>
-              取消
+              {t('action.cancel')}
             </button>
           </>
         ) : (
           <button style={buttonStyle('danger')} disabled={props.busy} onClick={() => setConfirming(true)}>
-            删除
+            {t('action.delete')}
           </button>
         )}
       </div>
@@ -1973,16 +1803,18 @@ interface ReminderDetailProps {
   reminder: ReminderRow
   zone: string
   onClose: () => void
-  onToast: (text: string) => void
+  onToast: (notice: Notice) => void
   onChanged: () => void
 }
 
 function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
+  const i18n = useI18n()
+  const { t, when, weekday } = i18n
   const { reminder } = props
   const [history, setHistory] = React.useState<ReminderHistory | null>(null)
-  const [historyError, setHistoryError] = React.useState<string | null>(null)
+  const [historyError, setHistoryError] = React.useState<Notice | null>(null)
   const [loading, setLoading] = React.useState(true)
-  const [title, setTitle] = React.useState(reminder.title)
+  const [title, setTitle] = React.useState(reminderTitle(reminder, t))
   const [prompt, setPrompt] = React.useState(reminder.prompt)
   const [kind, setKind] = React.useState<ReminderTimingChange['kind']>(reminder.kind === 'after' ? 'every' : reminder.kind)
   const [time, setTime] = React.useState('09:00')
@@ -1991,7 +1823,7 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
   const [weekdays, setWeekdays] = React.useState<number[]>([5])
   const [everySeconds, setEverySeconds] = React.useState(3600)
   const [saving, setSaving] = React.useState(false)
-  const [error, setError] = React.useState<string | null>(null)
+  const [error, setError] = React.useState<Notice | null>(null)
 
   const loadHistory = React.useCallback(async () => {
     setLoading(true)
@@ -2006,7 +1838,7 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
       setHistory(result.value)
       setHistoryError(null)
     } else {
-      setHistoryError(result.message)
+      setHistoryError(apiNotice(result))
     }
   }, [reminder.id, reminder.sessionId])
 
@@ -2026,7 +1858,7 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
       case 'every':
         return { kind: 'every', every_seconds: everySeconds }
       default:
-        return { kind: 'at', at: { date: new Date().toISOString().slice(0, 10), time, time_zone: timeZone } }
+        return { kind: 'at', at: { date: toZoneInput(new Date().toISOString(), timeZone).slice(0, 10), time, time_zone: timeZone } }
     }
   }
 
@@ -2043,82 +1875,81 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
     })
     setSaving(false)
     if (!result.ok) {
-      setError(result.message)
+      setError(apiNotice(result))
       return
     }
-    props.onToast(withTiming ? '已保存提醒名称、内容与触发规则' : '已保存提醒名称与内容')
+    props.onToast({ key: withTiming ? 'reminder.savedWithRule' : 'reminder.savedNameContent' })
     props.onChanged()
   }
 
+  const zoneLabel = reminder.timeZone ?? props.zone
   return (
-    <Modal title={`提醒：${reminder.title}`} onClose={props.onClose}>
+    <Modal title={t('reminder.detailTitle', { title })} onClose={props.onClose}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ ...card, background: C.layer2, fontSize: 12, color: C.label2 }}>
-          这是 DSH 原生会话提醒，由原生 schedule 服务投递。它没有执行记录：下面的记录只说明消息在何时投递给哪个会话。
-        </div>
+        <div style={{ ...card, background: C.layer2, fontSize: 12, color: C.label2 }}>{t('reminder.detailNote')}</div>
 
-        <Field label="名称">
-          <input value={title} onChange={(event) => setTitle(event.target.value)} style={inputStyle} />
+        <Field label={t('reminder.name')}>
+          <input value={title} onChange={(event) => setTitle(event.target.value)} style={{ ...inputStyle, width: '100%' }} />
         </Field>
-        <Field label="内容">
+        <Field label={t('reminder.content')}>
           <textarea
             value={prompt}
             onChange={(event) => setPrompt(event.target.value)}
             rows={3}
-            style={{ ...inputStyle, resize: 'vertical' }}
+            style={{ ...inputStyle, resize: 'vertical', width: '100%' }}
           />
         </Field>
 
-        <SectionTitle>触发规则</SectionTitle>
-        <Row label="类型">
+        <SectionTitle>{t('reminder.triggerRule')}</SectionTitle>
+        <Row label={t('reminder.type')}>
           <select
             value={kind}
             onChange={(event) => setKind(event.target.value as ReminderTimingChange['kind'])}
-            style={inputStyle}
+            style={{ ...inputStyle, width: '100%' }}
           >
-            <option value="daily">每天</option>
-            <option value="weekly">每周</option>
-            <option value="cron">Cron</option>
-            <option value="every">固定间隔</option>
-            <option value="at">单次</option>
+            <option value="daily">{t('reminder.typeDaily')}</option>
+            <option value="weekly">{t('reminder.typeWeekly')}</option>
+            <option value="cron">{t('reminder.typeCron')}</option>
+            <option value="every">{t('reminder.typeEvery')}</option>
+            <option value="at">{t('reminder.typeAt')}</option>
           </select>
         </Row>
         {kind === 'every' ? (
-          <Row label="间隔（秒）">
+          <Row label={t('reminder.intervalSeconds')}>
             <input
               type="number"
               min={60}
               value={everySeconds}
               onChange={(event) => setEverySeconds(Number(event.target.value))}
-              style={inputStyle}
+              style={{ ...inputStyle, width: '100%' }}
             />
           </Row>
         ) : kind === 'cron' ? (
-          <Row label="Cron 表达式">
-            <input value={expression} onChange={(event) => setExpression(event.target.value)} style={inputStyle} />
+          <Row label={t('reminder.cronExpr')}>
+            <input value={expression} onChange={(event) => setExpression(event.target.value)} style={{ ...inputStyle, width: '100%' }} />
           </Row>
         ) : (
-          <Row label="时间">
-            <input value={time} onChange={(event) => setTime(event.target.value)} style={inputStyle} />
+          <Row label={t('reminder.time')}>
+            <input value={time} onChange={(event) => setTime(event.target.value)} style={{ ...inputStyle, width: '100%' }} />
           </Row>
         )}
         {kind === 'weekly' ? (
-          <Row label="星期">
+          <Row label={t('reminder.weekday')}>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              {WEEKDAY_LABELS.map((label, index) => {
-                const day = index + 1
+              {[1, 2, 3, 4, 5, 6, 7].map((day) => {
                 const active = weekdays.includes(day)
                 return (
                   <button
-                    key={label}
+                    key={day}
                     style={buttonStyle(active ? 'primary' : 'ghost')}
+                    aria-pressed={active}
                     onClick={() =>
                       setWeekdays((current) =>
                         active ? current.filter((value) => value !== day) : [...current, day].sort((a, b) => a - b),
                       )
                     }
                   >
-                    {label}
+                    {weekday(day)}
                   </button>
                 )
               })}
@@ -2126,33 +1957,37 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
           </Row>
         ) : null}
         {kind !== 'every' ? (
-          <Row label="时区">
-            <input value={zone} onChange={(event) => setZone(event.target.value)} style={inputStyle} />
+          <Row label={t('reminder.timeZone')}>
+            <input value={zone} onChange={(event) => setZone(event.target.value)} style={{ ...inputStyle, width: '100%' }} />
           </Row>
         ) : null}
 
-        {error !== null ? <div style={{ fontSize: 12, color: C.error }}>{error}</div> : null}
-        <div style={{ display: 'flex', gap: 8 }}>
+        {error !== null ? (
+          <div style={{ fontSize: 12, color: C.error }} role="alert">
+            {noticeText(error, i18n)}
+          </div>
+        ) : null}
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button style={buttonStyle('primary')} disabled={saving} onClick={() => void save(false)}>
-            只保存名称与内容
+            {t('reminder.saveNameContent')}
           </button>
           <button style={buttonStyle()} disabled={saving} onClick={() => void save(true)}>
-            保存并修改触发规则
+            {t('reminder.saveWithRule')}
           </button>
         </div>
 
-        <SectionTitle>投递记录</SectionTitle>
+        <SectionTitle>{t('reminder.history')}</SectionTitle>
         {loading ? (
-          <div style={{ fontSize: 12, color: C.label2 }}>正在读取投递记录…</div>
+          <div style={{ fontSize: 12, color: C.label2 }}>{t('reminder.historyLoading')}</div>
         ) : historyError !== null ? (
-          <div style={{ fontSize: 12, color: C.error }}>
-            {historyError}
+          <div style={{ fontSize: 12, color: C.error }} role="alert">
+            {noticeText(historyError, i18n)}
             <button style={{ ...buttonStyle(), marginLeft: 8 }} onClick={() => void loadHistory()}>
-              重试
+              {t('action.retry')}
             </button>
           </div>
         ) : history === null || history.records.length === 0 ? (
-          <div style={{ fontSize: 12, color: C.label2 }}>还没有投递记录。</div>
+          <div style={{ fontSize: 12, color: C.label2 }}>{t('reminder.historyEmpty')}</div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {history.records.map((record: ReminderDelivery) => (
@@ -2161,10 +1996,13 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
                 style={{ ...card, background: C.layer2, padding: '8px 10px', fontSize: 12 }}
               >
                 <div style={{ color: C.label }}>
-                  已投递 · {shortTime(record.deliveredAt, reminder.timeZone ?? props.zone)}
+                  {t('reminder.delivered', { time: when(record.deliveredAt, zoneLabel) })}
                 </div>
                 <div style={{ color: C.label2, marginTop: 2 }}>
-                  计划时间 {shortTime(record.scheduledAt, reminder.timeZone ?? props.zone)} · 消息 {record.messageId}
+                  {t('reminder.historyScheduled', {
+                    scheduled: when(record.scheduledAt, zoneLabel),
+                    message: record.messageId,
+                  })}
                 </div>
                 {record.prompt === null ? null : (
                   <div style={{ color: C.caption, marginTop: 4, whiteSpace: 'pre-wrap' }}>{record.prompt}</div>
@@ -2173,8 +2011,10 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
             ))}
             {history.earlierRecordsPruned ? (
               <div style={{ fontSize: 11, color: C.caption }}>
-                更早的记录已被保留策略清理
-                {history.retention === null ? '' : `（保留 ${history.retention.days} 天 / ${history.retention.records} 条）`}
+                {t('reminder.historyPruned')}
+                {history.retention === null
+                  ? ''
+                  : t('reminder.historyRetention', { days: history.retention.days, records: history.retention.records })}
               </div>
             ) : null}
           </div>
@@ -2186,10 +2026,21 @@ function ReminderDetail(props: ReminderDetailProps): React.ReactElement {
 
 /** One-line hand-off for a panel selection persisted under the old key. */
 function LegacyRedirect(props: Record<string, unknown>): React.ReactElement {
-  const selectPanel = (props as { selectPanel?: (id: string) => void }).selectPanel
+  const service = localeService
+  if (service === null) return <LocaleMissing />
+  return (
+    <Localized slotT={props.t} service={service}>
+      <LegacyNotice selectPanel={(props as { selectPanel?: (id: string) => void }).selectPanel} />
+    </Localized>
+  )
+}
+
+function LegacyNotice(props: { selectPanel?: (id: string) => void }): React.ReactElement {
+  const { t } = useI18n()
   React.useEffect(() => {
-    selectPanel?.(NATIVE_PANEL_ID)
-  }, [selectPanel])
+    props.selectPanel?.(NATIVE_PANEL_ID)
+    // The hand-off runs once; a language switch must not re-select the panel.
+  }, [props.selectPanel])
   return (
     <div
       style={{
@@ -2200,21 +2051,21 @@ function LegacyRedirect(props: Record<string, unknown>): React.ReactElement {
         background: C.base,
         color: C.label2,
         fontSize: 13,
+        gap: 10,
+        flexWrap: 'wrap',
+        padding: 16,
+        textAlign: 'center',
       }}
     >
-      自动化任务已并入原生「自动化任务」入口
-      <button
-        style={{ ...buttonStyle(), marginLeft: 10 }}
-        onClick={() => selectPanel?.(NATIVE_PANEL_ID)}
-      >
-        打开
+      {t('legacy.redirect')}
+      <button style={buttonStyle()} onClick={() => props.selectPanel?.(NATIVE_PANEL_ID)}>
+        {t('action.open')}
       </button>
     </div>
   )
 }
 
 /* --------------------------------------------------------------- entry bits */
-
 
 /**
  * Client half. The Host rejects equal key + priority registrations; the lowest
@@ -2226,11 +2077,33 @@ function LegacyRedirect(props: Record<string, unknown>): React.ReactElement {
  * selection persisted before the upgrade still lands on the real page. Both
  * registrations live inside `ctx.slots.inject`, so disposing the plugin gives the
  * native page back.
+ *
+ * `locale: NS` makes the renderer hand both entries the Host's `t` for this
+ * namespace, and re-render them (with a fresh `t`) whenever the language
+ * changes. The dictionaries themselves live in a plugin effect, so unloading
+ * the plugin also withdraws them.
  */
 export function apply(ctx: {
-  slots: { inject: (name: string, run: () => unknown) => void; register: (options: Record<string, unknown>, component: unknown) => unknown }
+  slots: {
+    inject: (name: string, run: () => unknown) => void
+    register: (options: Record<string, unknown>, component: unknown) => unknown
+  }
+  locale?: unknown
+  effect?: (factory: () => (() => void) | void, label?: string) => unknown
   get?: (name: string, strict?: boolean) => unknown
 }): void {
+  localeService = adoptLocale(ctx.locale)
+  if (localeService === null) {
+    console.error(
+      '[dsh-task-center] missing Host locale service (ctx.locale); declare @deepseek-ai/dsh-client-locale in dsh.client.inject',
+    )
+  } else {
+    const service = localeService
+    const install = (): (() => void) => service.register(NS, { zh: { ...MESSAGES.zh }, en: { ...MESSAGES.en } })
+    if (typeof ctx.effect === 'function') ctx.effect(install, 'task-center dictionaries')
+    else install()
+  }
+
   const get = typeof ctx.get === 'function' ? ctx.get.bind(ctx) : () => undefined
   const uiWorkspace = get('uiWorkspace', false)
   // `layout` is read defensively: a missing service must not stop the page from
@@ -2246,13 +2119,13 @@ export function apply(ctx: {
 
   ctx.slots.inject('main', () =>
     ctx.slots.register(
-      { name: 'main', key: NATIVE_PANEL_ID, priority: -10, inject: () => ({ uiWorkspace }) },
+      { name: 'main', key: NATIVE_PANEL_ID, priority: -10, locale: NS, inject: () => ({ uiWorkspace }) },
       TaskCenterPage,
     ),
   )
   ctx.slots.inject('main', () =>
     ctx.slots.register(
-      { name: 'main', key: LEGACY_PANEL_ID, inject: () => ({ selectPanel }) },
+      { name: 'main', key: LEGACY_PANEL_ID, locale: NS, inject: () => ({ selectPanel }) },
       LegacyRedirect,
     ),
   )
@@ -2260,4 +2133,4 @@ export function apply(ctx: {
 
 export const source = { nativePanel: NATIVE_PANEL_ID }
 export const name = 'dsh-client-task-center'
-export const inject = ['slots']
+export const inject = ['slots', 'locale']
