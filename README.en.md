@@ -5,10 +5,10 @@
 
 **Scheduled Agent execution, run history, and file artifacts inside DeepSeek Harness.**
 
-[中文](README.md) · [Releases](https://github.com/Platato-DA/dsh-task-center/releases) · [Usage](docs/USAGE.md) · [Compatibility](docs/COMPATIBILITY.md)
+[中文](README.md) · [Releases](https://github.com/Platato-DA/dsh-task-center/releases) · [Usage](docs/USAGE.md) · [Compatibility](docs/COMPATIBILITY.md) · [Upgrade safety](docs/UPGRADE-SAFETY.md)
 
-An independent community plugin for **DeepSeek Harness 0.2.2-rc.3**
-(`engines.dsh` constraint `>=0.2.2-rc.1 <0.3.0`). Version **0.1.0-beta.3** is
+An independent community plugin for **DeepSeek Harness 0.2.2-rc.5**
+(`engines.dsh` constraint `>=0.2.1 <0.4.0`). Version **0.1.0-beta.4** is
 the current public beta. The interface follows your DSH UI language: English
 when DSH is English, Chinese when DSH is Chinese.
 
@@ -55,6 +55,12 @@ the form is never reset to defaults.
 - One native Automation entry containing both executable tasks and DSH's native
   conversation reminders. A delivered reminder records message delivery; an
   executable task records the Agent turn's outcome. Their stores stay separate.
+- **Upgrade safety**: a mount that throws now degrades to "management UI only"
+  with a retry affordance instead of a failed start; two consecutive failed
+  starts switch to a safe mode that starts no scheduling, corrupt state files
+  are set aside in place, and a state file from a newer version is mounted
+  read-only rather than overwritten. Root causes and recovery steps are in
+  [Upgrade safety](docs/UPGRADE-SAFETY.md).
 - **Multi-agent orchestration** (0.1.0-beta.3): chain Agent steps into a DAG —
   `dependsOn` for ordering, per-step model/permission/timeout, optional review
   loop (the step output goes to a reviewer Agent; `PASS` mark passes, otherwise
@@ -68,31 +74,39 @@ the form is never reset to defaults.
 
 ## Install
 
-Use an initialized DSH Desktop **0.2.2-rc.1 or newer (before 0.3.0)** installation and its matching `dsh`
-command. Launch Desktop once to initialize it, then **fully quit the app** before
-installing. See the [official Desktop command guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#terminal-command)
+Use an initialized DSH Desktop installation **0.2.1 or newer, before 0.4.0**
+(tested on 0.2.2-rc.5) and its matching `dsh` command. Launch Desktop once to
+initialize it, then **fully quit the app** before installing. See the
+[official Desktop command guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#terminal-command)
 if `dsh` is unavailable in your terminal.
 
-Download `dsh-external-dsh-task-center-0.1.0-beta.3.tgz` from
+Download `dsh-external-dsh-task-center-0.1.0-beta.4.tgz` from
 [Releases](https://github.com/Platato-DA/dsh-task-center/releases), then run from its
 download directory:
 
 ```sh
 dsh --version
-# Expected: 0.2.2-rc.1 ~ before 0.3.0
-dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.3.tgz
+# Expected: 0.2.1 ~ before 0.4.0
+dsh plugin --profile <profile> add ./dsh-external-dsh-task-center-0.1.0-beta.4.tgz
 ```
 
-Reopen Desktop and select the existing Automation page. `SHA256SUMS.txt` is
-provided with the release. A pinned GitHub install is also available; `lib/` is
-committed, so installation does not need a build script:
+Replace `<profile>` with your profile name, for example `desktop`. Reopen Desktop
+and select the existing Automation page. `SHA256SUMS.txt` is provided with the
+release. A pinned GitHub install is also available; `lib/` is committed, so
+installation does not need a build script:
 
 ```sh
-dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.3'
+dsh plugin --profile <profile> add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.4'
 ```
 
-Other DSH versions have not been accepted. Do not bypass the host compatibility
-check. Distribution is through GitHub; the package is not published to npm.
+DSH's startup pre-check reads `engines.dsh`: a version outside the range is
+disabled without an error dialog — the plugin simply disappears while the rest
+of the profile keeps working. At runtime the plugin only warns about an unknown
+DSH version; it does not block. To upgrade, `remove` first and then `add` — an
+installed copy cannot be overwritten in place — then close and reopen the page
+and run `npm run doctor -- --profile <profile>`. See
+[Upgrade safety](docs/UPGRADE-SAFETY.md) and [Usage](docs/USAGE.md) for the full
+sequence. Distribution is through GitHub; the package is not published to npm.
 
 ## Create a task
 

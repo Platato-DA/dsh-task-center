@@ -51,7 +51,9 @@ import {
   templateName,
   triggerLabel,
 } from '../shared/i18n.ts'
+import { BootStrip, CompatPanel, CrashBoundary } from './boundary.tsx'
 import { FlowsPanel } from './flows.tsx'
+import { PROTOCOL } from '../shared/protocol.ts'
 import {
   POLL_MS,
   TOAST_MS,
@@ -91,40 +93,89 @@ let localeService: LocaleService | null = null
 
 /* --------------------------------------------------------------- transport */
 
-/** A controlled message keeps its key, so it re-renders in the new language. */
-function useSnapshot(): { snapshot: StateSnapshot | null; error: ApiErr | null; reload: () => void } {
+/** A stale page after an update: the payload speaks a protocol this build lacks. */
+export interface Mismatch {
+  found: number | null
+  pluginVersion: string | null
+}
+
+interface SnapshotState {
+  snapshot: StateSnapshot | null
+  error: ApiErr | null
+  mismatch: Mismatch | null
+  reload: () => void
+}
+
+/**
+ * Poll the Host once per `POLL_MS`.
+ *
+ * Two properties matter more than the polling itself, and both were learned the
+ * hard way: a slow answer must not stack up behind the next tick (that turns a
+ * restart into a burst of failing requests), and a protocol the page cannot read
+ * must not be rendered at all. So the loop is a self-rescheduling timeout, it
+ * skips a tick while one is in flight, it backs off while the Host is away, and
+ * it validates `protocol` before handing the payload to the page.
+ */
+function useSnapshot(): SnapshotState {
   const [snapshot, setSnapshot] = React.useState<StateSnapshot | null>(null)
   const [error, setError] = React.useState<ApiErr | null>(null)
-  const load = React.useCallback(async () => {
-    const result = await call<StateSnapshot>({ op: 'state' })
-    if (result.ok) {
-      setSnapshot(result.value)
-      setError(null)
-    } else {
+  const [mismatch, setMismatch] = React.useState<Mismatch | null>(null)
+  const inflight = React.useRef(false)
+  const alive = React.useRef(true)
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const failures = React.useRef(0)
+
+  const apply = React.useCallback((result: Awaited<ReturnType<typeof call<StateSnapshot>>>): void => {
+    if (!alive.current) return
+    if (!result.ok) {
+      failures.current += 1
       setError(result)
+      return
     }
+    failures.current = 0
+    setError(null)
+    const value = result.value
+    const protocol = typeof value.protocol === 'number' ? value.protocol : null
+    if (protocol !== null && protocol !== PROTOCOL) {
+      // Keep the old snapshot off screen: it belongs to a different contract.
+      setMismatch({ found: protocol, pluginVersion: value.pluginVersion ?? null })
+      setSnapshot(null)
+      return
+    }
+    setMismatch(null)
+    setSnapshot(value)
   }, [])
+
+  const tick = React.useCallback(async (): Promise<void> => {
+    if (!alive.current) return
+    if (inflight.current) return
+    inflight.current = true
+    try {
+      apply(await call<StateSnapshot>({ op: 'state' }))
+    } finally {
+      inflight.current = false
+      if (!alive.current) return
+      // Back off to 10 s while the Host is away, so a restart is not hammered.
+      const delay = failures.current === 0 ? POLL_MS : Math.min(POLL_MS * 4, 10_000)
+      timer.current = setTimeout(() => void tick(), delay)
+    }
+  }, [apply])
+
   React.useEffect(() => {
-    let alive = true
-    const tick = (): void => {
-      void call<StateSnapshot>({ op: 'state' }).then((result) => {
-        if (!alive) return
-        if (result.ok) {
-          setSnapshot(result.value)
-          setError(null)
-        } else {
-          setError(result)
-        }
-      })
-    }
-    tick()
-    const handle = setInterval(tick, POLL_MS)
+    alive.current = true
+    void tick()
     return () => {
-      alive = false
-      clearInterval(handle)
+      alive.current = false
+      if (timer.current !== null) clearTimeout(timer.current)
     }
-  }, [])
-  return { snapshot, error, reload: () => void load() }
+  }, [tick])
+
+  const reload = React.useCallback((): void => {
+    if (timer.current !== null) clearTimeout(timer.current)
+    void tick()
+  }, [tick])
+
+  return { snapshot, error, mismatch, reload }
 }
 
 /* ------------------------------------------------------------------ tokens */
@@ -158,7 +209,9 @@ export function TaskCenterPage(props: Record<string, unknown>): React.ReactEleme
   if (service === null) return <LocaleMissing />
   return (
     <Localized slotT={props.t} service={service}>
-      <TaskCenterScreen uiWorkspace={props.uiWorkspace as UiWorkspace | undefined} />
+      <CrashBoundary>
+        <TaskCenterScreen uiWorkspace={props.uiWorkspace as UiWorkspace | undefined} />
+      </CrashBoundary>
     </Localized>
   )
 }
@@ -172,7 +225,7 @@ function TaskCenterScreen(props: { uiWorkspace?: UiWorkspace }): React.ReactElem
   const i18n = useI18n()
   const { t, tp, locale } = i18n
   void locale
-  const { snapshot, error, reload } = useSnapshot()
+  const { snapshot, error, mismatch, reload } = useSnapshot()
   const [tab, setTab] = React.useState<'tasks' | 'flows' | 'runs'>('tasks')
   const [statusFilter, setStatusFilter] = React.useState<'all' | 'enabled' | 'paused'>('all')
   const [query, setQuery] = React.useState('')
@@ -271,7 +324,7 @@ function TaskCenterScreen(props: { uiWorkspace?: UiWorkspace }): React.ReactElem
   }
 
   const startNew = (templateId: string | null): void => {
-    const template = snapshot?.templates.find((entry) => entry.id === templateId) ?? null
+    const template = (snapshot?.templates ?? []).find((entry) => entry.id === templateId) ?? null
     setEditing(draftTask(template, zone, t))
     setTemplatePicker(false)
   }
@@ -286,6 +339,12 @@ function TaskCenterScreen(props: { uiWorkspace?: UiWorkspace }): React.ReactElem
     setBusy(false)
     if (succeeded) setSelected([])
     if (succeeded && action === 'delete') setConfirmBulk(false)
+  }
+
+  // A stale bundle must not be rendered against a newer payload: show the two
+  // protocol numbers instead of letting the shape mismatch throw deeper in.
+  if (mismatch !== null) {
+    return <CompatPanel found={mismatch.found} expected={PROTOCOL} pluginVersion={mismatch.pluginVersion} />
   }
 
   return (
@@ -306,6 +365,8 @@ function TaskCenterScreen(props: { uiWorkspace?: UiWorkspace }): React.ReactElem
             {t('action.newTask')}
           </button>
         </header>
+
+        <BootStrip boot={snapshot?.boot} onResumed={reload} />
 
         {error !== null ? (
           <div style={{ ...card, marginTop: 14, borderColor: C.danger, color: C.error, fontSize: 12 }} role="alert">

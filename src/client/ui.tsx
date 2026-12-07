@@ -217,6 +217,11 @@ export const ERROR_KEYS: Readonly<Record<string, string>> = {
   unsupported_media_type: 'error.unsupportedMediaType',
   bad_json: 'error.badJson',
   workspace_create_failed: 'error.workspaceCreateFailed',
+  network: 'error.network',
+  timeout: 'error.timeout',
+  protocol_mismatch: 'error.protocolMismatch',
+  boot_unavailable: 'error.bootUnavailable',
+  boot_resume_failed: 'error.bootResumeFailed',
 }
 
 export function apiNotice(error: ApiErr): Notice {
@@ -228,17 +233,67 @@ export function apiNotice(error: ApiErr): Notice {
   return { key: mapped, params: { message: error.message }, raw: error.message }
 }
 
+/** A request that never settles leaves the page "connecting" forever. */
+const CALL_TIMEOUT_MS = 20_000
+
+/**
+ * One JSON round trip, with the three failure modes this transport really sees:
+ *
+ *  - the Host is restarting, so the fetch itself fails (`network`);
+ *  - the Host is restarting and the browser gets the Host's HTML error page
+ *    instead of JSON — after an update that is a *version* mismatch, and calling
+ *    it "network" sends the user looking in the wrong place (`protocol_mismatch`);
+ *  - the Host half is busy or restarted mid-request, so no answer arrives
+ *    (`timeout`).
+ */
 export async function call<T>(request: Record<string, unknown>): Promise<ApiResult<T>> {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = controller === null ? null : setTimeout(() => controller.abort(), CALL_TIMEOUT_MS)
   try {
     const response = await fetch(API, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(request),
       credentials: 'same-origin',
+      ...(controller === null ? {} : { signal: controller.signal }),
     })
-    return (await response.json()) as ApiResult<T>
+    // Only trust the header when there is one: a fetch stub (and some older
+    // runtimes) omit `headers`, and calling `.get` on that would surface as a
+    // connection failure instead of what it is.
+    const headers = (response as { headers?: { get?: (name: string) => string | null } }).headers
+    const type = typeof headers?.get === 'function' ? headers.get('content-type') ?? '' : ''
+    if (type !== '' && !type.includes('json')) {
+      return {
+        ok: false,
+        code: 'protocol_mismatch',
+        message: `接口返回了 ${type}（HTTP ${String(response.status)}），通常是插件刚更新而页面还是旧缓存`,
+      }
+    }
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch {
+      return {
+        ok: false,
+        code: 'protocol_mismatch',
+        message: `接口返回的不是 JSON（HTTP ${String(response.status)}），通常是插件刚更新而页面还是旧缓存`,
+      }
+    }
+    if (body === null || typeof body !== 'object' || typeof (body as { ok?: unknown }).ok !== 'boolean') {
+      return { ok: false, code: 'protocol_mismatch', message: '接口返回的结构不符合预期，通常是插件刚更新而页面还是旧缓存' }
+    }
+    return body as ApiResult<T>
   } catch (error) {
-    return { ok: false, code: 'network', message: (error as Error).message }
+    const aborted = (error as { name?: string }).name === 'AbortError'
+    return {
+      ok: false,
+      code: aborted ? 'timeout' : 'network',
+      message: aborted
+        ? `接口 ${String(CALL_TIMEOUT_MS / 1000)} 秒没有响应，宿主可能正在重启`
+        : (error as Error).message,
+    }
+  } finally {
+    if (timer !== null) clearTimeout(timer)
   }
 }
 

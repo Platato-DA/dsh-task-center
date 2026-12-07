@@ -4,18 +4,31 @@
 
 | Item | Public beta |
 | --- | --- |
-| Plugin | `0.1.0-beta.2` |
-| DeepSeek Harness | Exactly `0.2.1-rc.5` |
+| Plugin | `0.1.0-beta.4` |
+| DeepSeek Harness | Tested on `0.2.2-rc.5`; `engines.dsh` is `>=0.2.1 <0.4.0` |
 | Actual installed screenshots | macOS Desktop, supplied by maintainer on 2026-10-31 |
 | Development | Node.js 22+, pnpm 9.15.9 |
 | Automated CI | Linux Node 22/24, macOS Node 22; workflow results are visible in Actions |
 | UI language | Follows the DSH UI locale (`zh` / `en`); no plugin-level preference. Built-in template `task.prompt` text stays Chinese in this release |
 | Distribution | GitHub source/tag and prebuilt Release `.tgz`; not npm |
 
-`engines.dsh` intentionally stays narrow. DSH's session, permission and native
-slot APIs are evolving. Passing unit tests on another platform does not establish
-host compatibility. Windows, Linux Desktop and web-profile UI acceptance have
-not been completed for this release.
+`engines.dsh` is now a range wide enough to survive a normal DSH patch release,
+not a per-version lock. DSH's session, permission and native slot APIs are still
+evolving, and a narrow range once turned one Host update into a plugin that the
+startup pre-check silently disabled (`disabling profile plugin <id>` on stderr,
+the rest of the profile unaffected — users saw "the plugin disappeared"). The
+lower bound is therefore the oldest API generation this build still supports,
+and the upper bound stops before the next breaking minor.
+
+At runtime the plugin **only warns, it does not block**. The Host does not expose
+its own version to plugins (there is no `app` service and no `DSH_VERSION`), so
+the plugin probes capabilities and treats a missing version as `unknown`. A
+version at or above `0.3.0` is reported as `untested-newer` in a strip on the
+page; `unknown` runs silently. Neither verdict prevents loading. The compatibility
+record in this table plus CI remains the real evidence, not the range itself.
+Passing unit tests elsewhere does not establish host compatibility. Windows,
+Linux Desktop and web-profile UI acceptance have not been completed for this
+release.
 
 ### Language surface
 
@@ -49,8 +62,11 @@ language-switch matrix there is still pending maintainer confirmation.
    common build directories are skipped. It may miss deeper outputs or include
    unrelated concurrent edits. A successful model turn does not validate outputs.
 5. **Local state.** Task prompts, paths and output summaries are unencrypted JSON.
-   Writes use temporary files and rename, without `fsync`; abrupt power loss may
-   still lose recent data. Keep private backups. History is bounded (default 300),
+   Writes go through a temporary file, `fsync` and an atomic rename; a refused
+   write returns `false` instead of throwing, so a full disk loses that change
+   rather than failing the mount. A state file larger than 64 MB is set aside,
+   and one written by a newer plugin version is left byte-for-byte in place and
+   mounted read-only. Keep private backups. History is bounded (default 300),
    and clearing history removes the associated preview links, not the files.
 6. **Native reminders.** Their host service has no pause switch. The UI disables
    that action explicitly. Updates use compare-and-set; conflicting edits require

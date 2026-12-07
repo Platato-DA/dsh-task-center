@@ -79,6 +79,10 @@ export class FlowEngine {
   /* ------------------------------------------------------------------ life */
 
   start(): void {
+    // `start()` is called from an async continuation after the task engine
+    // resolves; a reload in that window would otherwise re-attach this disposed
+    // generation's listener and let a dead orchestrator keep advancing steps.
+    if (this.disposed) return
     // Step settlement rides the task engine's change signal: finish() persists
     // the Run record *before* notify fires, so store.runs already shows the
     // final status when we look.

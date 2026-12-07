@@ -1,8 +1,12 @@
 # PROGRESS — dsh-task-center 编排升级
 
-> 版本：@dsh-external/dsh-task-center **0.1.0-beta.3**
+> 版本：@dsh-external/dsh-task-center **0.1.0-beta.3** · git commit `e1c7a9a` · tag `v0.1.0-beta.3`
 > 目标运行时：DSH `>=0.2.2-rc.1 <0.3.0`（实测 0.2.2-rc.3，GUI 端口 51536）
 > 最后更新：2026-11-16（纽约时间）
+
+---
+
+> **0.1.0-beta.4 追加（本次）**：升级安全治理。详见 `docs/UPGRADE-SAFETY.md`。
 
 ---
 

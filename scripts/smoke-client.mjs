@@ -43,7 +43,30 @@ function createContext(defaultValue) {
   return context
 }
 
+/**
+ * Minimal React stand-in: just enough for the panel to render outside a browser.
+ * `Component` is here because the panel keeps a real error boundary (a class is
+ * the only way React lets a subtree catch its own render throw), and the smoke
+ * run must be able to construct it even though it never throws.
+ */
+class SmokeComponent {
+  // React's own marker: `render` distinguishes a class component from a plain
+  // function component by looking for this on the prototype.
+  static isReactComponent = {}
+
+  constructor(props) {
+    this.props = props
+    this.state = {}
+  }
+
+  setState(update) {
+    const next = typeof update === 'function' ? update(this.state) : update
+    this.state = { ...this.state, ...next }
+  }
+}
+
 const React = {
+  Component: SmokeComponent,
   createElement,
   Fragment: '__fragment__',
   createContext,
@@ -759,7 +782,13 @@ function evaluate(node) {
     rendering = { hooks: instances.get(key), index: 0, depth: previous === null ? 0 : previous.depth + 1 }
     let produced
     try {
-      produced = node.type({ ...node.props, children: node.children })
+      // A class component is the only kind with `render` on its prototype; a
+      // plain function component must be called, a class must be constructed.
+      const isClass = typeof node.type.prototype?.render === 'function' ||
+        node.type.prototype?.isReactComponent !== undefined
+      produced = isClass
+        ? new node.type({ ...node.props, children: node.children }).render()
+        : node.type({ ...node.props, children: node.children })
     } finally {
       rendering = previous
     }

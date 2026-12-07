@@ -2,14 +2,14 @@
 
 [![CI](https://github.com/Platato-DA/dsh-task-center/actions/workflows/ci.yml/badge.svg)](https://github.com/Platato-DA/dsh-task-center/actions/workflows/ci.yml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
-[![DSH 0.2.2-rc.3](https://img.shields.io/badge/DSH-0.2.2--rc.3-333333)](docs/COMPATIBILITY.md)
+[![DSH 0.2.2-rc.5](https://img.shields.io/badge/DSH-0.2.2--rc.5-333333)](docs/COMPATIBILITY.md)
 [![Public beta](https://img.shields.io/badge/status-public%20beta-orange.svg)](https://github.com/Platato-DA/dsh-task-center/releases)
 
 **在 DeepSeek Harness 里定时执行 Agent 任务、编排多 Agent 协作，留下运行记录和真实文件产物。**
 
-[English](README.en.md) · [安装与使用](docs/USAGE.md) · [兼容性与限制](docs/COMPATIBILITY.md) · [发布检查](docs/RELEASE-READINESS.md) · [Release 下载](https://github.com/Platato-DA/dsh-task-center/releases)
+[English](README.en.md) · [安装与使用](docs/USAGE.md) · [兼容性与限制](docs/COMPATIBILITY.md) · [升级安全](docs/UPGRADE-SAFETY.md) · [发布检查](docs/RELEASE-READINESS.md) · [Release 下载](https://github.com/Platato-DA/dsh-task-center/releases)
 
-这是独立的社区插件，适配 **DeepSeek Harness 0.2.2-rc.3**（`engines.dsh` 约束 `>=0.2.2-rc.1 <0.3.0`）。当前版本为 **0.1.0-beta.3**，欢迎试用和反馈；界面语言跟随 DSH 的界面语言设置。
+这是独立的社区插件，适配 **DeepSeek Harness 0.2.2-rc.5**（`engines.dsh` 约束 `>=0.2.1 <0.4.0`）。当前版本为 **0.1.0-beta.4**，欢迎试用和反馈；界面语言跟随 DSH 的界面语言设置。
 
 ![安装后的自动化任务页面](docs/screenshots/task-list.png)
 
@@ -33,6 +33,7 @@
 - **选择会话模式**：每次新建独立会话，或持续使用该任务的专属会话；跨次数据可以保存在任务自己的数据目录。
 - **在对话中管理**：通过 `task_create`、`task_list` 等九个工具创建和管理任务，与界面共用校验与存储。
 - **复用原有入口**：接入原生“自动化任务”页面，同屏显示自动执行任务与原生对话提醒。提醒继续由 DSH 投递，两类数据分别保存。
+- **升级安全**：挂载整体抛错时会降级成“只挂管理界面”并给出重试入口，不再让一次失败拖垮整次启动；连续两次启动失败自动进入安全模式，坏状态文件就地隔离，未来版本的状态文件只读不覆盖。根因与救援步骤见 [升级安全](docs/UPGRADE-SAFETY.md)。
 
 | 类型 | 到点后的行为 | 记录含义 |
 | --- | --- | --- |
@@ -41,25 +42,25 @@
 
 ## 安装
 
-需要已经初始化的 DSH Desktop **0.2.1-rc.5**，以及该版本配套的 `dsh` 终端命令。先启动 Desktop 一次完成初始化，安装前**完全退出应用**。终端命令的设置见 [DSH 官方 Desktop 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#terminal-command)。
+需要已经初始化的 DSH Desktop（支持 **0.2.1 及以上、`0.4.0` 之前**；实测版本 0.2.2-rc.5），以及该版本配套的 `dsh` 终端命令。先启动 Desktop 一次完成初始化，安装前**完全退出应用**。终端命令的设置见 [DSH 官方 Desktop 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#terminal-command)。
 
-从 [Releases](https://github.com/Platato-DA/dsh-task-center/releases) 下载 `dsh-external-dsh-task-center-0.1.0-beta.3.tgz`，在下载目录执行：
+从 [Releases](https://github.com/Platato-DA/dsh-task-center/releases) 下载 `dsh-external-dsh-task-center-0.1.0-beta.4.tgz`，在下载目录执行：
 
 ```sh
 dsh --version
-# 预期：0.2.2-rc.1 ~ 0.3.0 之前
-dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.3.tgz
+# 预期：0.2.1 ~ 0.4.0 之前
+dsh plugin --profile <profile> add ./dsh-external-dsh-task-center-0.1.0-beta.4.tgz
 ```
 
-重新打开 Desktop，进入左侧原有的“自动化任务”。Release 附带 `SHA256SUMS.txt`，可用于核对下载文件。
+`<profile>` 换成实际的 profile 名，例如 `desktop`。重新打开 Desktop，进入左侧原有的“自动化任务”。Release 附带 `SHA256SUMS.txt`，可用于核对下载文件。
 
 也可以安装固定的 GitHub 标签（仓库已包含 `lib/`，无需安装时编译）：
 
 ```sh
-dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.3'
+dsh plugin --profile <profile> add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.4'
 ```
 
-安装与升级会经过 DSH 自身的版本检查。其他 DSH 版本目前不在支持范围；不要通过修改版本约束来绕过检查。更多方式、故障排查、升级和卸载见 [使用指南](docs/USAGE.md)。本项目目前通过 GitHub 分发，尚未发布到 npm。
+DSH 启动时会按 `engines.dsh` 做预检：范围外的插件直接降级为 disabled（插件无声消失，其余功能照常），所以不要把范围外的版本当成能用。运行时插件对未知版本只告警、不拦截。升级必须先 `remove` 再 `add`（已安装的同名包不能原地覆盖），换包后关掉页面重新打开，再跑一次 `npm run doctor -- --profile <profile>` 自检。完整流程见 [升级安全](docs/UPGRADE-SAFETY.md) 与 [使用指南](docs/USAGE.md)。本项目目前通过 GitHub 分发，尚未发布到 npm。
 
 ## 多 Agent 编排（0.1.0-beta.3 新增）
 

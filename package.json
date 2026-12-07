@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-task-center",
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
   "description": "Schedule real Agent runs in DeepSeek Harness with per-task models, workspaces, run history and artifacts.",
   "private": true,
   "type": "module",
@@ -34,7 +34,7 @@
   "packageManager": "pnpm@9.15.9",
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.1 <0.4.0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -43,8 +43,10 @@
     "smoke": "node scripts/smoke-client.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:package": "node scripts/check-package.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "test:upgrade": "node scripts/test-upgrade.mjs",
     "prepack": "npm run build",
-    "gate": "npm run typecheck && npm run test && npm run build && npm run smoke",
+    "gate": "npm run typecheck && npm run test && npm run test:upgrade && npm run build && npm run smoke && npm run check:package",
     "verify:timeout": "node scripts/verify-timeout.mjs",
     "verify:boot": "node scripts/verify-boot.mjs"
   },

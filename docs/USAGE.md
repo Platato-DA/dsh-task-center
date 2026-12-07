@@ -2,19 +2,20 @@
 
 ## 版本与安装
 
-支持范围为 DSH **0.2.1-rc.5**，插件 **0.1.0-beta.2**。首次使用 Desktop
-应先启动一次完成初始化，再完全退出。安装前保留自己的 DSH 配置与任务数据备份。
+实测环境为 DSH **0.2.2-rc.5**（`engines.dsh` 为 `>=0.2.1 <0.4.0`），插件
+**0.1.0-beta.4**。首次使用 Desktop 应先启动一次完成初始化，再完全退出。安装前
+保留自己的 DSH 配置与任务数据备份。
 
 推荐下载 GitHub Release 的 `.tgz`，在下载目录执行：
 
 ```sh
-dsh plugin --profile desktop add ./dsh-external-dsh-task-center-0.1.0-beta.2.tgz
+dsh plugin --profile <profile> add ./dsh-external-dsh-task-center-0.1.0-beta.4.tgz
 ```
 
 也可以安装带预构建产物的固定标签：
 
 ```sh
-dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.2'
+dsh plugin --profile <profile> add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.4'
 ```
 
 开发者可克隆后构建，再通过绝对路径安装本地目录：
@@ -22,23 +23,45 @@ dsh plugin --profile desktop add 'github:Platato-DA/dsh-task-center#v0.1.0-beta.
 ```sh
 pnpm install --frozen-lockfile
 pnpm gate
-dsh plugin --profile desktop add "$(pwd)"
+dsh plugin --profile <profile> add "$(pwd)"
 ```
 
 路径安装通常会链接到源码目录。后续构建可能改变下一次加载的插件代码，删除源码目录也会使该安装失效。正式使用建议采用 Release 包。
 
-使用 web profile 的开发者可以把 `desktop` 换成 `web`；首版的实际安装截图与既有宿主验收来自 macOS Desktop，其他环境请参阅 [兼容范围](COMPATIBILITY.md)。
+`<profile>` 换成实际的 profile 名，例如 `desktop` 或 `web`；首版的实际安装截图与既有宿主验收来自 macOS Desktop，其他环境请参阅 [兼容范围](COMPATIBILITY.md)。
 
 ## 升级与卸载
 
-升级前完全退出 Desktop、备份数据，再用新版本 `.tgz` 重新执行 `add`。启动后可刷新界面以加载客户端新包。不要卸载原生 `@deepseek-ai/dsh-client-ui-schedule`；本插件依靠其原有侧栏入口。
+升级是换一代代码，不是覆盖一个文件。顺序固定为 **remove → add**：已安装的同名包
+再 `add` 一次会被 `already-installed` 拒绝。先备份数据，再换包：
 
 ```sh
-dsh plugin --profile desktop list
-dsh plugin --profile desktop remove @dsh-external/dsh-task-center
+# 1. 备份任务、运行记录与编排定义
+cp -R "$HOME/.dsh/storages/dsh-task-center" \
+      "$HOME/dsh-task-center-backup-$(date +%Y%m%d-%H%M%S)"
+
+# 2. 完全退出 DSH，然后换包
+dsh plugin --profile <profile> list
+dsh plugin --profile <profile> remove @dsh-external/dsh-task-center
+dsh plugin --profile <profile> add ./dsh-external-dsh-task-center-0.1.0-beta.4.tgz
+
+# 3. 启动后在仓库目录做一次只读自检
+npm run doctor -- --profile <profile>
 ```
 
-卸载后重新打开 Desktop，自动化任务页恢复为原生页面。插件任务、历史记录与产物留在磁盘上，不会被卸载命令主动清理。删除任务也不会删除产物与历史记录。
+**升级后必须关掉「自动化任务」页面重新打开**（或在页面上点「刷新页面」/重新加载）。
+客户端包按 release 缓存，旧标签页会继续跑旧的 `client.js`；宿主已经是新的，
+页面却还是旧的，就会显示「界面缓存与宿主不是同一个版本」。刷新即可，不需要重装。
+
+不要手改 profile 的 `cordis.patch.yml` 的 `insert`：装包只走 CLI。包自带的
+`cordis.patch.yml` 是正常的 bundle 声明；会出问题的是 profile 目录里手工追加的条目。
+如果页面顶部出现黄色条，说明这次没有进入完整启动（安全模式只挂管理界面、不调度），
+原因和「恢复完整启动」按钮都在条上。
+
+不要卸载原生 `@deepseek-ai/dsh-client-ui-schedule`；本插件依靠其原有侧栏入口。
+完整的原因、救援步骤与失败面说明见 [升级安全](UPGRADE-SAFETY.md)。
+
+卸载后重新打开 DSH，自动化任务页恢复为原生页面。插件任务、历史记录与产物留在磁盘上，不会被卸载命令主动清理。删除任务也不会删除产物与历史记录。
 
 ## 新建任务
 
@@ -81,7 +104,7 @@ dsh plugin --profile desktop remove @dsh-external/dsh-task-center
 
 beta.2 起，运行详情保存并显示本次实际的超时设置和截止时间。期限在开始执行时固定，包含准备会话、模型和权限所花的时间；编辑任务不会追溯改变已经开始的运行。期限之后才到达的完成事件按超时处理，避免定时器晚回调时误记成功。持续会话在超时或取消后会改用新会话，隔离旧运行迟到的事件。旧历史没有这两个新字段时会显示“旧记录未保存”。
 
-状态文件损坏时会保留 `.corrupt-*` 文件；记录部分不合法时先保留 `.invalid-*.bak` 备份，再加载可识别记录。旧格式迁移另写 `.pre-workspace-*.bak`。备份包含私人提示词与路径，请不要上传到 issue。
+状态文件损坏时会保留 `.corrupt-*` 文件（超过 64 MB 则是 `.oversize-*`）；记录部分不合法时先保留 `.invalid-*.bak` 备份，再加载可识别记录。旧格式迁移另写 `.pre-workspace-*.bak`。若文件来自更新版本的插件，原文件原位保留、本次只读且不启动调度，不会覆盖。各后缀的含义与处置见 [升级安全](UPGRADE-SAFETY.md#状态文件的几种后缀)。备份包含私人提示词与路径，请不要上传到 issue。
 
 ## 宿主配置与诊断
 
@@ -95,7 +118,7 @@ beta.2 起，运行详情保存并显示本次实际的超时设置和截止时�
 
 ## 常见问题
 
-- **看不到入口或有重复页注册错误**：确认宿主为 rc.5、原生侧栏插件仍启用、重启后刷新了界面。本插件用 `main/schedules` 的 `priority: -10`，保留原生注册。
+- **看不到入口或有重复页注册错误**：确认宿主在支持范围内（实测版本 0.2.2-rc.5）、原生侧栏插件仍启用、重启后刷新了界面。本插件用 `main/schedules` 的 `priority: -10`，保留原生注册。
 - **页面 503**：缺少宿主信任检查能力时接口拒绝访问；不要绕过校验，确认宿主版本和服务加载情况。
 - **任务失败**：打开运行详情，再进入执行会话查错误。模型被移除、工作区消失或权限服务不可用均会明确失败。
 - **一直等待审批**：所选原生权限要求人工审批。无人应答最终会超时；请检查任务需要的操作与权限，勿默认改成完全权限。

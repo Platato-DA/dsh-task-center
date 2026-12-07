@@ -91,11 +91,12 @@ interface FakeRequestInit {
   url: string
   body?: string
   contentType?: string
+  headers?: Record<string, string>
 }
 
 /** A request stand-in; a body becomes a one-chunk readable. */
 function makeRequest(init: FakeRequestInit): any {
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = { ...init.headers }
   if (init.contentType !== undefined) headers['content-type'] = init.contentType
   const base =
     init.body === undefined
@@ -481,10 +482,38 @@ console.log('\n公开发布：诊断默认关闭与请求信任')
   host.engine.dispose()
   rmSync(host.dir, { recursive: true, force: true })
 }
-for (const [trust, status] of [['untrusted', 403], ['missing', 503]] as const) {
+for (const [trust, status] of [['untrusted', 403], ['missing', 403]] as const) {
   const host = makeHost({ trust })
+  // No browser metadata and no loopback Host header: refused, but with 403 —
+  // a missing trust service is not the Host being unhealthy, it is the request
+  // not proving where it came from.
   const response = await call(host.handler, { url: `${API_PREFIX}/api?op=state` })
   eq(`信任检查 ${trust} 时拒绝访问`, response.statusCode, status)
+  host.engine.dispose()
+  rmSync(host.dir, { recursive: true, force: true })
+}
+{
+  // The trust service is gone on this Host build. The panel must keep working:
+  // a local request without browser metadata, or one the browser marks
+  // same-origin, is let through; a page from another origin is not.
+  const host = makeHost({ trust: 'missing' })
+  const local = await call(host.handler, { url: `${API_PREFIX}/api?op=state`, headers: { host: '127.0.0.1:63699' } })
+  eq('信任服务缺失时本机请求仍可用', local.statusCode, 200)
+  const sameSite = await call(host.handler, {
+    url: `${API_PREFIX}/api?op=state`,
+    headers: { host: '127.0.0.1:63699', 'sec-fetch-site': 'same-origin' },
+  })
+  eq('信任服务缺失时同源页面仍可用', sameSite.statusCode, 200)
+  const cross = await call(host.handler, {
+    url: `${API_PREFIX}/api?op=state`,
+    headers: { host: '127.0.0.1:63699', origin: 'https://evil.example' },
+  })
+  eq('信任服务缺失时跨源请求被拒', cross.statusCode, 403)
+  const hostile = await call(host.handler, {
+    url: `${API_PREFIX}/api?op=state`,
+    headers: { host: '127.0.0.1:63699', 'sec-fetch-site': 'cross-site' },
+  })
+  eq('信任服务缺失时跨站请求被拒', hostile.statusCode, 403)
   host.engine.dispose()
   rmSync(host.dir, { recursive: true, force: true })
 }

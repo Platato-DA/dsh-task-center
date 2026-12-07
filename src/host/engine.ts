@@ -147,9 +147,18 @@ export class TaskEngine {
   /** Wire host events, restore pending schedules, and fire any missed run. */
   async start(): Promise<void> {
     if (this.started) return
-    this.started = true
     this.generation += 1
-    this.stopListening.push(this.ctx.on('session/event', (session: any, event: any) => this.onSessionEvent(session, event)))
+    const generation = this.generation
+    // Wiring the host event stream is the one step that can fail outright on a
+    // newer Host (the service behind `ctx.on` may be renamed). It runs first and
+    // inside the failure path, and `started` is only set once everything below
+    // succeeded: an engine that looks armed but never fires is the worst state,
+    // because nothing in the UI says why tasks stopped.
+    try {
+      this.stopListening.push(this.ctx.on('session/event', (session: any, event: any) => this.onSessionEvent(session, event)))
+    } catch (error) {
+      throw new Error(`订阅会话事件失败：${(error as Error).message}`)
+    }
     // Migration and orphan cleanup both touch stored records. A surprise in
     // either must not stop the scheduler from arming: an un-armed engine would
     // silently stop every task until the next restart.
@@ -158,12 +167,14 @@ export class TaskEngine {
     } catch (error) {
       this.log('error', `迁移旧任务失败，已跳过：${(error as Error).message}`)
     }
+    if (this.disposed || generation !== this.generation) return
     try {
       this.reconcileOrphans()
     } catch (error) {
       this.log('error', `收尾上次未完成的运行失败：${(error as Error).message}`)
     }
     this.arm()
+    this.started = true
     this.log('info', `任务中心已启动：${this.store.tasks.length} 个任务，${this.store.runs.length} 条运行记录`)
     try {
       await this.tick()
@@ -301,10 +312,10 @@ export class TaskEngine {
     return {
       now: new Date(this.now()).toISOString(),
       timeZone: hostTimeZone(),
-      tasks: [...this.store.tasks].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
-      runs: [...this.store.runs].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
-      flows: [...this.store.flows].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
-      flowRuns: [...this.store.flowRuns].sort((left, right) => right.createdAt.localeCompare(left.createdAt)),
+      tasks: [...this.store.tasks].sort((left, right) => bornAt(left).localeCompare(bornAt(right))),
+      runs: [...this.store.runs].sort((left, right) => bornAt(right).localeCompare(bornAt(left))),
+      flows: [...this.store.flows].sort((left, right) => bornAt(left).localeCompare(bornAt(right))),
+      flowRuns: [...this.store.flowRuns].sort((left, right) => bornAt(right).localeCompare(bornAt(left))),
       models,
       templates: TEMPLATES,
       flowTemplates: FLOW_TEMPLATES,
@@ -871,7 +882,7 @@ export class TaskEngine {
     if (filter?.taskId !== undefined && filter.taskId !== 'all') {
       runs = runs.filter((run) => run.taskId === filter.taskId)
     }
-    runs.sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+    runs.sort((left, right) => bornAt(right).localeCompare(bornAt(left)))
     return runs.slice(0, filter?.limit ?? 200)
   }
 
@@ -1137,7 +1148,18 @@ export class TaskEngine {
 
   /* -------------------------------------------------------------- execution */
 
-  private async execute(item: QueueItem): Promise<void> {
+  /** Same reason again: the scheduler starts runs with `void this.execute(...)`. */
+  private execute(item: QueueItem): Promise<void> {
+    return this.executeRun(item).catch((failure: unknown) => {
+      try {
+        this.log('error', `执行任务失败：${describeFailure(failure)}`)
+      } catch {
+        /* logging must not rethrow */
+      }
+    })
+  }
+
+  private async executeRun(item: QueueItem): Promise<void> {
     const task = this.taskOf(item.taskId)
     const run = this.store.runs.find((entry) => entry.id === item.runId)
     if (task === undefined || run === undefined) return
@@ -1539,7 +1561,18 @@ export class TaskEngine {
     return lines.join('\n')
   }
 
-  private async onTimeout(active: ActiveRun, runId: string): Promise<void> {
+  /** Same reason as `finish`: called from a timer and from `canContinue`. */
+  private onTimeout(active: ActiveRun, runId: string): Promise<void> {
+    return this.onTimeoutRun(active, runId).catch((failure: unknown) => {
+      try {
+        this.log('error', `处理运行超时失败：${describeFailure(failure)}`)
+      } catch {
+        /* logging must not rethrow */
+      }
+    })
+  }
+
+  private async onTimeoutRun(active: ActiveRun, runId: string): Promise<void> {
     if (!this.active.has(runId)) return
     active.cancelReason = 'timeout'
     this.patchRun(runId, (run) => {
@@ -1647,7 +1680,27 @@ export class TaskEngine {
 
   /* -------------------------------------------------------------- finishing */
 
-  private async finish(
+  /**
+   * Total wrapper: the Host treats an unhandled rejection as fatal (it calls
+   * `process.exit(1)` from its own `unhandledRejection` hook), and `finish` is
+   * called fire-and-forget from timers and event handlers. A throw inside the
+   * bookkeeping half must therefore become a log line, never a rejection.
+   */
+  private finish(
+    active: ActiveRun,
+    status: RunStatus,
+    error: { message: string; code: string | null } | null,
+  ): Promise<void> {
+    return this.finishRun(active, status, error).catch((failure: unknown) => {
+      try {
+        this.log('error', `收尾运行记录失败：${describeFailure(failure)}`)
+      } catch {
+        /* logging must not rethrow */
+      }
+    })
+  }
+
+  private async finishRun(
     active: ActiveRun,
     status: RunStatus,
     error: { message: string; code: string | null } | null,
@@ -1702,6 +1755,13 @@ export class TaskEngine {
       }
     }
     if (run !== undefined) run.retryAt = null
+    // Retention here as well as on enqueue: a task that runs once a day would
+    // otherwise keep every finished record until the next launch, and the file
+    // grows one JSON.stringify per run.
+    this.store.replace(
+      this.store.tasks,
+      pruneRuns(this.store.runs, this.options.runHistory, (entry) => this.isLive(entry)),
+    )
     this.persist()
     this.notify()
     this.arm()
@@ -1970,7 +2030,7 @@ function normalizeReasoning(input: unknown): ModelCatalogEntry['reasoning'] {
 }
 
 function mergeTaskOrder(tasks: Task[]): Task[] {
-  return [...tasks].sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+  return [...tasks].sort((left, right) => bornAt(left).localeCompare(bornAt(right)))
 }
 
 /**
@@ -1979,11 +2039,11 @@ function mergeTaskOrder(tasks: Task[]): Task[] {
  * becomes an orphan and the trigger disappears silently.
  */
 function pruneRuns(runs: Run[], limit: number, isLive: (run: Run) => boolean): Run[] {
-  const ordered = [...runs].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  const ordered = [...runs].sort((left, right) => bornAt(right).localeCompare(bornAt(left)))
   const live = ordered.filter((run) => isLive(run))
   const liveIds = new Set(live.map((run) => run.id))
   const keep = ordered.filter((run) => !liveIds.has(run.id)).slice(0, Math.max(limit, 20))
-  return [...live, ...keep].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+  return [...live, ...keep].sort((left, right) => bornAt(right).localeCompare(bornAt(left)))
 }
 
 /** The model a task asked for, in a comparable form (empty = follow default). */
@@ -2019,6 +2079,26 @@ function extractText(message: any): string {
     if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
   }
   return parts.join('\n').trim()
+}
+
+/**
+ * One-line description of a caught value. Used by the fire-and-forget wrappers:
+ * they turn a rejected job into a log line instead of an unhandled rejection,
+ * which the Host escalates to `process.exit(1)`.
+ */
+/** Sort key that survives a record written before `createdAt` was mandatory. */
+function bornAt(record: { createdAt?: string }): string {
+  return typeof record.createdAt === 'string' ? record.createdAt : ''
+}
+
+function describeFailure(failure: unknown): string {
+  if (failure instanceof Error) return `${failure.name}: ${failure.message}`
+  if (typeof failure === 'string') return failure
+  try {
+    return JSON.stringify(failure) ?? String(failure)
+  } catch {
+    return String(failure)
+  }
 }
 
 function clip(text: string): string {

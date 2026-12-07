@@ -10,7 +10,8 @@
 import { createReadStream, realpathSync, statSync } from 'node:fs'
 import { extname, join, resolve, sep } from 'node:path'
 
-import type { ApiErr, ApiRequest, ApiResult } from '../shared/types.ts'
+import type { ApiErr, ApiRequest, ApiResult, BootState } from '../shared/types.ts'
+import { PLUGIN_VERSION, PROTOCOL } from '../shared/protocol.ts'
 import type { TaskEngine } from './engine.ts'
 import type { FlowEngine } from './flow.ts'
 import { fail } from './engine.ts'
@@ -50,6 +51,19 @@ export interface ApiDeps {
   ctx?: AnyCtx
   /** Off by default. Some probes create sessions or invoke a paid model. */
   diagnostics?: boolean
+  /**
+   * Boot ledger bridge. Present on every mount; the page reads `boot` to show
+   * safe mode and to offer "resume full start". Absent only in unit tests that
+   * call `dispatch` directly.
+   */
+  boot?: BootBridge
+}
+
+/** What the transport may ask of the boot guard. Both calls are best-effort. */
+export interface BootBridge {
+  report: () => BootState
+  /** Leave safe mode and start the engines now; rejects only on a real failure. */
+  resume: () => Promise<void>
 }
 
 /** Mount the API routes; the returned disposer unmounts them again. */
@@ -92,8 +106,17 @@ async function handle(deps: ApiDeps, req: any, res: any): Promise<void> {
   // The Host's own request-trust rule, the same one the DSH web endpoints apply:
   // a request from an untrusted authority never reaches the task book.
   const trusted = requestTrusted(deps, req)
-  if (trusted !== true) {
-    sendText(res, trusted === null ? 503 : 403, 'forbidden: untrusted Host request')
+  if (trusted === null) {
+    // The Host no longer exposes a trust service (renamed, or absent on this
+    // build). A blanket refusal would take the whole panel down over an API
+    // detail that has nothing to do with the user's tasks, so fall back to the
+    // browser's own signal and refuse only what really is cross-origin.
+    if (!sameOrigin(req)) {
+      sendText(res, 403, 'forbidden: cross-origin request')
+      return
+    }
+  } else if (trusted !== true) {
+    sendText(res, 403, 'forbidden: untrusted Host request')
     return
   }
   try {
@@ -106,13 +129,45 @@ async function handle(deps: ApiDeps, req: any, res: any): Promise<void> {
       return
     }
     if (path === `${API_PREFIX}/ping`) {
-      sendJson(res, 200, { ok: true, value: { pong: true, version: 2, marker: 'b2' } })
+      sendJson(res, 200, {
+        ok: true,
+        value: {
+          pong: true,
+          plugin: PLUGIN_VERSION,
+          protocol: PROTOCOL,
+          safeMode: deps.boot === undefined ? false : safeReport(deps.boot).safeMode,
+        },
+      })
       return
     }
     sendText(res, 404, 'not found')
   } catch (error) {
     deps.log('error', `接口异常：${(error as Error).message}`)
     sendJson(res, 500, { ok: false, code: 'internal', message: (error as Error).message })
+  }
+}
+
+/**
+ * Read the boot report without letting a broken ledger break the whole page: if
+ * the guard throws (it should not), the page still gets its task list.
+ */
+function safeReport(boot: BootBridge): BootState {
+  try {
+    return boot.report()
+  } catch (error) {
+    return {
+      pluginVersion: PLUGIN_VERSION,
+      safeMode: false,
+      engineStarted: false,
+      streak: 0,
+      upgraded: false,
+      previousVersion: null,
+      lastFailure: `启动台账读取失败：${(error as Error).message}`,
+      lastReadyAt: null,
+      attempts: 0,
+      mountedAt: new Date(0).toISOString(),
+      dshWarning: null,
+    }
   }
 }
 
@@ -201,11 +256,26 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
         ok: true,
         value: {
           ...snapshot,
+          protocol: PROTOCOL,
+          pluginVersion: PLUGIN_VERSION,
+          ...(deps.boot === undefined ? {} : { boot: safeReport(deps.boot) }),
           reminders: reminders.rows,
           reminderError: reminders.error,
           reminderErrorCode: reminders.errorCode,
           reminderErrorDetail: reminders.detail,
         },
+      }
+    }
+    case 'boot.reset': {
+      // The one deliberate way out of safe mode. Failing here is expected (that
+      // is why the plugin is in safe mode), so the answer carries the failure
+      // text instead of pretending the engines are running.
+      if (deps.boot === undefined) return fail('boot_unavailable', '本次挂载没有启动台账，无法切换启动模式')
+      try {
+        await deps.boot.resume()
+        return { ok: true, value: safeReport(deps.boot) }
+      } catch (error) {
+        return fail('boot_resume_failed', (error as Error).message)
       }
     }
     case 'reminder.history': {
@@ -258,14 +328,25 @@ async function dispatch(deps: ApiDeps, request: ApiRequest): Promise<ApiResult<u
         return reminderFailure('reminder_delete_failed', error)
       }
     }
-    case 'task.save':
+    case 'task.save': {
+      // Validated here, not inside the engine: the engine reads `input.id` on
+      // its first line, so a missing body became a 500 instead of a complaint
+      // about the request. The panel shows the difference.
+      if (request.task === null || typeof request.task !== 'object') {
+        return { ok: false, code: 'invalid_task', message: '缺少 task 参数' }
+      }
       return engine.saveTask(request.task)
+    }
     case 'task.delete':
       return engine.deleteTask(request.id)
     case 'task.enabled':
       return engine.setEnabled(request.id, request.enabled)
-    case 'task.bulk':
+    case 'task.bulk': {
+      if (!Array.isArray(request.ids) || typeof request.action !== 'string') {
+        return { ok: false, code: 'invalid_task', message: '缺少 ids 或 action 参数' }
+      }
       return engine.bulk(request.ids, request.action)
+    }
     case 'task.duplicate':
       // The copy suffix is UI copy: the caller sends the one for its locale.
       return engine.duplicate(request.id, request.suffix)
@@ -706,6 +787,44 @@ function isInternalFile(target: string, deps: ApiDeps): boolean {
  * Ask the Host whether this request may be trusted.
  * @returns true/false when the capability exists, `null` when it is absent.
  */
+function readHeader(req: any, name: string): string | null {
+  try {
+    const raw = req?.headers?.[name]
+    if (typeof raw === 'string') return raw
+    if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0]
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Used only when the Host's trust service is unavailable. Not a replacement for
+ * it: a non-browser caller on loopback passes, which is exactly the population
+ * the trust service exists to separate from a hostile page — and a hostile page
+ * always announces itself through `Sec-Fetch-Site` or `Origin`.
+ */
+function sameOrigin(req: any): boolean {
+  const host = readHeader(req, 'host')
+  if (host === null || host === '') return false
+  const site = readHeader(req, 'sec-fetch-site')
+  if (site !== null) return site === 'same-origin' || site === 'none'
+  const origin = readHeader(req, 'origin')
+  if (origin !== null) {
+    try {
+      return new URL(origin).host === host
+    } catch {
+      return false
+    }
+  }
+  return (
+    host.startsWith('127.0.0.1') ||
+    host.startsWith('localhost') ||
+    host.startsWith('[::1]') ||
+    host.startsWith('::1')
+  )
+}
+
 function requestTrusted(deps: ApiDeps, req: any): boolean | null {
   const ctx = deps.ctx as { get?: (name: string, strict?: boolean) => any } | undefined
   let connection: any

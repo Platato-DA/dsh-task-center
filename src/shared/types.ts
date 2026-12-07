@@ -9,8 +9,9 @@ import type {
   ReminderRow,
   ReminderTimingChange,
 } from '../host/reminders.ts'
+import type { BootReport } from '../host/boot.ts'
 
-export type { ReminderDelivery, ReminderHistory, ReminderRow, ReminderTimingChange }
+export type { ReminderDelivery, ReminderHistory, ReminderRow, ReminderTimingChange, BootReport }
 
 /** Real execution state of one run — delivery is never reported as success. */
 export type RunStatus =
@@ -447,10 +448,35 @@ export interface StateSnapshot {
   /** Non-null when a catalog read failed; the rest of the page still works. */
   workspaceError: string | null
   permissionError: string | null
+  /**
+   * Wire protocol this payload was built with. The browser compares it before
+   * rendering: after an update the open tab still runs the *old* client bundle,
+   * and a payload it cannot read is a white page. Absent on builds before the
+   * field existed, which the client treats as "same generation".
+   */
+  protocol?: number
+  /** Build identity, for the "restart DSH" panel and the bug report. */
+  pluginVersion?: string
+  /**
+   * Boot ledger: safe mode, upgrade detection, the failure that stopped the
+   * last mount. Absent when the Host half is too old to have one.
+   */
+  boot?: BootState
+}
+
+/**
+ * Boot ledger as the page sees it. `engineStarted` is the honest signal: safe
+ * mode can serve the page while the scheduler is deliberately not running.
+ */
+export interface BootState extends BootReport {
+  engineStarted: boolean
+  /** Non-null when the running DSH is outside the version this build verified. */
+  dshWarning?: string | null
 }
 
 export type ApiRequest =
   | { op: 'state' }
+  | { op: 'boot.reset' }
   | { op: 'task.save'; task: Task }
   | { op: 'task.delete'; id: string }
   | { op: 'task.enabled'; id: string; enabled: boolean }

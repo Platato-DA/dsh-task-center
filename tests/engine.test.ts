@@ -2021,7 +2021,11 @@ function baseFlow(overrides: Partial<Flow> = {}): Flow {
   )
   const s = new TaskStore(file)
   s.load()
-  eq('坏时区编排加载时被拒收', s.flows.length, 0)
+  // A bad time zone is a field to repair, not a reason to delete the flow: the
+  // user wrote those steps and a silent deletion looks exactly like data loss.
+  eq('坏时区编排被保留', s.flows.length, 1)
+  check('坏时区编排的时区被修复为合法值',
+    s.flows[0]?.timeZone !== 'Not/AZone' && (s.flows[0]?.timeZone ?? '') !== '')
   rmSync(dir, { recursive: true, force: true })
 }
 
