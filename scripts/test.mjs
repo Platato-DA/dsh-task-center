@@ -18,7 +18,7 @@ mkdirSync(outDir, { recursive: true })
 
 // Every suite is bundled and run in its own process, so one failing file cannot
 // hide the results of another and the exit code aggregates.
-const suites = ['tests/engine.test.ts', 'tests/api.test.ts', 'tests/i18n.test.ts']
+const suites = ['tests/engine.test.ts', 'tests/api.test.ts', 'tests/i18n.test.ts', 'tests/upgrade.test.ts']
 let failed = 0
 for (const suite of suites) {
   const outfile = join(outDir, `${basename(suite, '.ts')}.mjs`)

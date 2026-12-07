@@ -1146,11 +1146,33 @@ function varsFrom(raw: unknown): Record<string, string> {
   return vars
 }
 
-/** Register every tool on the Host tool service; returns a disposer. */
+/**
+ * Register every tool on the Host tool service; returns a disposer.
+ *
+ * All-or-nothing: a Host that refuses one definition (a schema keyword it no
+ * longer supports, a reserved name) must not leave the tools registered so far
+ * behind. A half-registered layer is worse than none, because the next reload
+ * cannot tell what is already there.
+ */
 export function registerTools(ctx: AnyCtx, deps: ToolDeps): () => void {
   const disposers: Array<() => void> = []
+  const failed: string[] = []
   for (const definition of buildTools(deps)) {
-    disposers.push(ctx.tools.register(definition))
+    try {
+      disposers.push(ctx.tools.register(definition))
+    } catch (error) {
+      failed.push(`${definition.name}（${(error as Error).message}）`)
+    }
+  }
+  if (failed.length > 0) {
+    for (const dispose of disposers.splice(0)) {
+      try {
+        dispose()
+      } catch {
+        /* already released */
+      }
+    }
+    throw new Error(`工具注册失败：${failed.join('、')}`)
   }
   return () => {
     for (const dispose of disposers.splice(0)) {

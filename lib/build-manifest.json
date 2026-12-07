@@ -1,0 +1,25 @@
+{
+  "plugin": "@dsh-external/dsh-task-center",
+  "version": "0.1.0-beta.4",
+  "protocol": 3,
+  "stateVersion": 2,
+  "builtAt": "2026-12-07T08:51:00.306Z",
+  "files": [
+    {
+      "name": "client.js",
+      "bytes": 290779
+    },
+    {
+      "name": "impl.js.map",
+      "bytes": 543098
+    },
+    {
+      "name": "impl.js",
+      "bytes": 289467
+    },
+    {
+      "name": "index.js",
+      "bytes": 512
+    }
+  ]
+}

@@ -41,6 +41,7 @@ import {
   inputStyle,
   useI18n,
 } from './ui.tsx'
+import { CrashBoundary } from './boundary.tsx'
 
 /* ------------------------------------------------------------ labels/colors */
 
@@ -552,7 +553,9 @@ export function FlowsPanel(props: {
       ) : null}
 
       {props.focusRun !== null ? (
-        <FlowRunDetail flowRun={props.focusRun} zone={zone} onClose={() => props.onFocusRun(null)} />
+        <CrashBoundary title={props.focusRun.flowName}>
+          <FlowRunDetail flowRun={props.focusRun} zone={zone} onClose={() => props.onFocusRun(null)} />
+        </CrashBoundary>
       ) : null}
     </div>
   )
@@ -1461,7 +1464,12 @@ function FlowRunDetail(props: { flowRun: FlowRun; zone: string; onClose: () => v
     }
   }, [flowRun.id, flowRun.status])
   const log = flowRun.log ?? []
-  const doneCount = flowRun.steps.filter((step) => step.status === 'succeeded').length
+  // A run recorded by an older build may predate `steps`/`vars`, and the record
+  // is kept as-is by the store's normalizer. Reading through defaults keeps an
+  // old history entry from taking the whole panel down when it is opened.
+  const steps = Array.isArray(flowRun.steps) ? flowRun.steps : []
+  const vars = flowRun.vars !== null && typeof flowRun.vars === 'object' ? flowRun.vars : {}
+  const doneCount = steps.filter((step) => step.status === 'succeeded').length
   return (
     <Modal title={t('flow.runTitle', { name: flowRun.flowName })} onClose={props.onClose} wide>
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(96px, 120px) 1fr', gap: '8px 12px', fontSize: 12 }}>
@@ -1473,12 +1481,12 @@ function FlowRunDetail(props: { flowRun: FlowRun; zone: string; onClose: () => v
         <Field label={t('run.field.ended')}>{when(flowRun.endedAt, props.zone)}</Field>
         <Field label={t('run.field.duration')}>{duration(flowRun.durationMs)}</Field>
         <Field label={t('flow.runProgress')}>
-          {t('flow.runProgressValue', { done: doneCount, total: flowRun.steps.length })}
+          {t('flow.runProgressValue', { done: doneCount, total: steps.length })}
         </Field>
-        {Object.keys(flowRun.vars).length === 0 ? null : (
+        {Object.keys(vars).length === 0 ? null : (
           <Field label={t('flow.varsTitle')}>
             <span style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
-              {Object.entries(flowRun.vars).map(([key, value]) => (
+              {Object.entries(vars).map(([key, value]) => (
                 <span key={key} style={{ fontSize: 11, background: C.layer2, border: `1px solid ${C.border}`, borderRadius: 6, padding: '1px 7px' }}>
                   {key}={value}
                 </span>
@@ -1505,7 +1513,7 @@ function FlowRunDetail(props: { flowRun: FlowRun; zone: string; onClose: () => v
       <section style={{ marginTop: 16 }}>
         <SectionTitle>{t('flow.runSteps')}</SectionTitle>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          {flowRun.steps.map((step) => {
+          {steps.map((step) => {
             const open = expanded === step.stepId
             return (
               <div key={step.stepId} style={{ ...card, background: C.layer2, border: `1px solid ${C.borderSoft}`, padding: '10px 12px' }}>
